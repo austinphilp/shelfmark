@@ -32,6 +32,20 @@ def test_book_language_is_user_overridable():
     assert field.user_overridable is True
 
 
+def test_best_release_format_priorities_have_sensible_ordered_defaults():
+    fields = {field.key: field for field in search_mode_settings() if hasattr(field, "key")}
+
+    ebook = fields["BEST_RELEASE_FORMATS_EBOOK"]
+    audiobook = fields["BEST_RELEASE_FORMATS_AUDIOBOOK"]
+
+    assert ebook.user_overridable is True
+    assert [item["id"] for item in ebook.default[:4]] == ["epub", "azw3", "mobi", "pdf"]
+    assert all(item["enabled"] is True for item in ebook.default)
+    assert audiobook.user_overridable is True
+    assert [item["id"] for item in audiobook.default[:3]] == ["m4b", "mp3", "m4a"]
+    assert all(item["enabled"] is True for item in audiobook.default)
+
+
 def test_book_language_stored_under_the_general_tab_still_resolves(tmp_path):
     """BOOK_LANGUAGE moved from the General tab to Search Mode with no migration.
 

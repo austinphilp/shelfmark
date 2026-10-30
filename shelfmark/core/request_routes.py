@@ -573,7 +573,16 @@ def register_request_routes(
 
         is_admin = bool(session.get("is_admin", False))
         db_user_id: int | None = None
-        if not is_admin:
+        on_behalf_of_user_id = request.args.get("on_behalf_of_user_id")
+        if on_behalf_of_user_id not in (None, ""):
+            if not is_admin:
+                return jsonify({"error": "Admin access required"}), 403
+            db_user_id = normalize_positive_int(on_behalf_of_user_id)
+            if db_user_id is None:
+                return jsonify({"error": "Invalid on_behalf_of_user_id"}), 400
+            if not user_db.get_user(user_id=db_user_id):
+                return jsonify({"error": "User not found"}), 404
+        elif not is_admin:
             db_user_id, db_gate = _require_db_user_id()
             if db_gate is not None:
                 return db_gate
@@ -618,7 +627,7 @@ def register_request_routes(
         return jsonify(
             {
                 "requests_enabled": requests_enabled,
-                "is_admin": is_admin,
+                "is_admin": is_admin and on_behalf_of_user_id in (None, ""),
                 "allow_notes": coerce_bool(effective.get("REQUESTS_ALLOW_NOTES"), default=True),
                 "defaults": {
                     "ebook": (

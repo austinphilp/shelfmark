@@ -17,6 +17,7 @@ interface CardViewProps {
   onDetails: (id: string) => Promise<void>;
   onDownload: (book: Book) => Promise<void>;
   onGetReleases: (book: Book) => Promise<void>;
+  onBrowseReleases: (book: Book) => Promise<void>;
   buttonState: ButtonStateInfo;
   animationDelay?: number;
   showSeriesPosition?: boolean;
@@ -28,6 +29,7 @@ export const CardView = ({
   onDetails,
   onDownload,
   onGetReleases,
+  onBrowseReleases,
   buttonState,
   animationDelay = 0,
   showSeriesPosition = false,
@@ -35,7 +37,6 @@ export const CardView = ({
 }: CardViewProps) => {
   const { searchMode } = useSearchMode();
   const [isLoadingDetails, setIsLoadingDetails] = useState(false);
-  const [isLoadingReleases, setIsLoadingReleases] = useState(false);
   const [imageLoaded, setImageLoaded] = useState(false);
   const [imageError, setImageError] = useState(false);
   const [isHovered, setIsHovered] = useState(false);
@@ -55,15 +56,6 @@ export const CardView = ({
       await onDetails(id);
     } finally {
       setIsLoadingDetails(false);
-    }
-  };
-
-  const handleGetReleases = async (selectedBook: Book) => {
-    setIsLoadingReleases(true);
-    try {
-      await onGetReleases(selectedBook);
-    } finally {
-      setIsLoadingReleases(false);
     }
   };
 
@@ -245,10 +237,8 @@ export const CardView = ({
             book={book}
             buttonState={buttonState}
             onDownload={onDownload}
-            onGetReleases={(selectedBook) => {
-              void handleGetReleases(selectedBook);
-            }}
-            isLoadingReleases={isLoadingReleases}
+            onGetReleases={onGetReleases}
+            onBrowseReleases={onBrowseReleases}
             size="sm"
             className="flex-1"
           />
@@ -259,10 +249,8 @@ export const CardView = ({
         book={book}
         buttonState={buttonState}
         onDownload={onDownload}
-        onGetReleases={(selectedBook) => {
-          void handleGetReleases(selectedBook);
-        }}
-        isLoadingReleases={isLoadingReleases}
+        onGetReleases={onGetReleases}
+        onBrowseReleases={onBrowseReleases}
         className="hidden rounded-none sm:flex"
         fullWidth
         style={{

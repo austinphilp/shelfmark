@@ -67,6 +67,36 @@ def _assert_emit_call(mock_emit, index: int, event: str, payload: dict, room: st
 
 
 class TestDownloadPolicyGuards:
+    def test_admin_on_behalf_download_enforces_target_user_policy(self, main_module, client):
+        admin = _create_user(main_module, prefix="admin", role="admin")
+        target = _create_user(main_module, prefix="target")
+        main_module.user_db.set_user_settings(
+            target["id"], {"REQUEST_POLICY_DEFAULT_EBOOK": "request_release"}
+        )
+        _set_session(client, user_id=admin["username"], db_user_id=admin["id"], is_admin=True)
+
+        with patch.object(main_module, "get_auth_mode", return_value="builtin"):
+            with patch.object(
+                main_module,
+                "load_users_request_policy_settings",
+                return_value=_policy(default_ebook="download"),
+            ):
+                with patch.object(main_module.backend, "queue_release") as mock_queue_release:
+                    resp = client.post(
+                        "/api/releases/download",
+                        json={
+                            "source": "direct_download",
+                            "source_id": "book-123",
+                            "content_type": "ebook",
+                            "on_behalf_of_user_id": target["id"],
+                        },
+                    )
+
+        assert resp.status_code == 403
+        assert resp.json["code"] == "policy_requires_request"
+        assert resp.json["required_mode"] == "request_release"
+        mock_queue_release.assert_not_called()
+
     def test_release_download_endpoint_blocks_before_queue_when_policy_requires_request(
         self, main_module, client
     ):
@@ -2934,6 +2964,29 @@ class TestPolicyEndpointEdgeCases:
         assert resp.status_code == 200
         assert resp.json["is_admin"] is True
 
+    def test_admin_can_load_target_user_policy_without_admin_bypass(self, main_module, client):
+        admin = _create_user(main_module, prefix="admin", role="admin")
+        target = _create_user(main_module, prefix="target")
+        main_module.user_db.set_user_settings(
+            target["id"], {"REQUEST_POLICY_DEFAULT_EBOOK": "request_release"}
+        )
+        _set_session(client, user_id=admin["username"], db_user_id=admin["id"], is_admin=True)
+        policy = _policy(default_ebook="download")
+
+        with patch.object(main_module, "get_auth_mode", return_value="builtin"):
+            with patch(
+                "shelfmark.core.request_routes.load_users_request_policy_settings",
+                return_value=policy,
+            ):
+                resp = client.get(
+                    "/api/request-policy",
+                    query_string={"on_behalf_of_user_id": target["id"]},
+                )
+
+        assert resp.status_code == 200
+        assert resp.json["is_admin"] is False
+        assert resp.json["defaults"]["ebook"] == "request_release"
+
     def test_policy_endpoint_reflects_per_user_overrides(self, main_module, client):
         user = _create_user(main_module, prefix="reader")
         _set_session(client, user_id=user["username"], db_user_id=user["id"], is_admin=False)
@@ -2957,6 +3010,20 @@ class TestPolicyEndpointEdgeCases:
         assert resp.status_code == 200
         assert resp.json["defaults"]["ebook"] == "request_release"
         assert resp.json["defaults"]["audiobook"] == "download"
+
+    def test_non_admin_cannot_load_another_users_policy(self, main_module, client):
+        actor = _create_user(main_module, prefix="reader")
+        target = _create_user(main_module, prefix="target")
+        _set_session(client, user_id=actor["username"], db_user_id=actor["id"], is_admin=False)
+
+        with patch.object(main_module, "get_auth_mode", return_value="builtin"):
+            resp = client.get(
+                "/api/request-policy",
+                query_string={"on_behalf_of_user_id": target["id"]},
+            )
+
+        assert resp.status_code == 403
+        assert resp.json == {"error": "Admin access required"}
 
     def test_policy_endpoint_without_session_returns_401(self, main_module, client):
         with patch.object(main_module, "get_auth_mode", return_value="builtin"):

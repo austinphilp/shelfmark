@@ -17,6 +17,12 @@ from shelfmark.config.email_settings import check_email_connection
 from shelfmark.config.migrations import migrate_audiobook_formats
 from shelfmark.core.languages import supported_book_languages
 from shelfmark.core.logger import setup_logger
+from shelfmark.core.release_preferences import (
+    AUDIOBOOK_FORMAT_PRIORITY,
+    EBOOK_FORMAT_PRIORITY,
+    build_format_priority_default,
+    build_format_priority_options,
+)
 from shelfmark.core.settings_registry import (
     ActionButton,
     CheckboxField,
@@ -609,6 +615,30 @@ def search_mode_settings() -> list[SettingsField]:
             description="The release source tab to open by default in the release modal for audiobooks. Uses the book release source if not set.",
             options=_get_audiobook_release_source_options,  # Callable - evaluated lazily to avoid circular imports
             default="",
+            show_when={"field": "SEARCH_MODE", "value": "universal"},
+            user_overridable=True,
+        ),
+        OrderableListField(
+            key="BEST_RELEASE_FORMATS_EBOOK",
+            label="Preferred Book Formats",
+            description=(
+                "Formats used by Get, in priority order. Disabled formats remain available "
+                "through Browse but are skipped by automatic selection."
+            ),
+            options=build_format_priority_options(EBOOK_FORMAT_PRIORITY),
+            default=build_format_priority_default(EBOOK_FORMAT_PRIORITY),
+            show_when={"field": "SEARCH_MODE", "value": "universal"},
+            user_overridable=True,
+        ),
+        OrderableListField(
+            key="BEST_RELEASE_FORMATS_AUDIOBOOK",
+            label="Preferred Audiobook Formats",
+            description=(
+                "Formats used by Get, in priority order. Disabled formats remain available "
+                "through Browse but are skipped by automatic selection."
+            ),
+            options=build_format_priority_options(AUDIOBOOK_FORMAT_PRIORITY),
+            default=build_format_priority_default(AUDIOBOOK_FORMAT_PRIORITY),
             show_when={"field": "SEARCH_MODE", "value": "universal"},
             user_overridable=True,
         ),

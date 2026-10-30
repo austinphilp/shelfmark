@@ -142,6 +142,7 @@ class TestResultToRelease:
             _make_result(protocol="torrent", seeders=10, leechers=2)
         )
         assert torrent.seeders == 10
+        assert torrent.leechers == 2
         assert torrent.peers == "10 / 2"
 
     def test_fallback_source_id_when_no_guid(self):

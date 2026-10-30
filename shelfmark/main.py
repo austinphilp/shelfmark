@@ -448,18 +448,24 @@ def _resolve_release_content_type(data: dict[str, Any], source: Any) -> tuple[st
     return "ebook", False
 
 
-def _resolve_policy_mode_for_current_user(*, source: Any, content_type: Any) -> PolicyMode | None:
+def _resolve_policy_mode_for_current_user(
+    *,
+    source: Any,
+    content_type: Any,
+    policy_user_id: Any = None,
+    enforce_for_admin: bool = False,
+) -> PolicyMode | None:
     """Resolve policy mode for current session, or None when policy guard is bypassed."""
     auth_mode = get_auth_mode()
     if auth_mode == "none":
         return None
-    if session.get("is_admin", False):
+    if session.get("is_admin", False) and not enforce_for_admin:
         return None
     if user_db is None:
         return None
 
     global_settings = load_users_request_policy_settings()
-    db_user_id = session.get("db_user_id")
+    db_user_id = policy_user_id if policy_user_id is not None else session.get("db_user_id")
     user_settings: dict[str, Any] | None = None
     if db_user_id is not None:
         try:
@@ -1211,11 +1217,24 @@ def api_download_release() -> Response | tuple[Response, int]:
         if "source" not in data:
             return jsonify({"error": "source is required"}), 400
 
+        db_user_id = session.get("db_user_id")
+        _username = session.get("user_id")
+        on_behalf_of_user_id = data.get("on_behalf_of_user_id")
+        db_user_id, _username, on_behalf_error = _resolve_download_user_context(
+            db_user_id,
+            _username,
+            on_behalf_of_user_id,
+        )
+        if on_behalf_error:
+            return on_behalf_error
+
         source = data["source"]
         resolved_content_type, inferred_content_type = _resolve_release_content_type(data, source)
         policy_mode = _resolve_policy_mode_for_current_user(
             source=source,
             content_type=resolved_content_type,
+            policy_user_id=db_user_id,
+            enforce_for_admin=on_behalf_of_user_id not in (None, ""),
         )
         if policy_mode is not None and policy_mode != PolicyMode.DOWNLOAD:
             return _policy_block_response(policy_mode)
@@ -1233,16 +1252,6 @@ def api_download_release() -> Response | tuple[Response, int]:
         )
 
         priority = data.get("priority", 0)
-        # Per-user download overrides
-        db_user_id = session.get("db_user_id")
-        _username = session.get("user_id")
-        db_user_id, _username, on_behalf_error = _resolve_download_user_context(
-            db_user_id,
-            _username,
-            data.get("on_behalf_of_user_id"),
-        )
-        if on_behalf_error:
-            return on_behalf_error
         success, error_msg = backend.queue_release(
             release_payload,
             priority,
@@ -1276,6 +1285,18 @@ def api_config() -> Response | tuple[Response, int]:
         )
 
         db_user_id = get_session_db_user_id(session)
+        on_behalf_of_user_id = request.args.get("on_behalf_of_user_id")
+        if on_behalf_of_user_id not in (None, ""):
+            if not session.get("is_admin", False):
+                return jsonify({"error": "Admin access required"}), 403
+            try:
+                db_user_id = int(on_behalf_of_user_id)
+            except TypeError, ValueError:
+                return jsonify({"error": "Invalid on_behalf_of_user_id"}), 400
+            if db_user_id <= 0:
+                return jsonify({"error": "Invalid on_behalf_of_user_id"}), 400
+            if user_db is None or not user_db.get_user(user_id=db_user_id):
+                return jsonify({"error": "User not found"}), 404
 
         search_mode = app_config.get("SEARCH_MODE", "universal", user_id=db_user_id)
         default_release_source = app_config.get(
@@ -1325,6 +1346,12 @@ def api_config() -> Response | tuple[Response, int]:
             "metadata_search_fields": get_provider_search_fields(metadata_ui_provider),
             "default_release_source": default_release_source,
             "default_release_source_audiobook": default_release_source_audiobook,
+            "best_release_formats_ebook": app_config.get(
+                "BEST_RELEASE_FORMATS_EBOOK", [], user_id=db_user_id
+            ),
+            "best_release_formats_audiobook": app_config.get(
+                "BEST_RELEASE_FORMATS_AUDIOBOOK", [], user_id=db_user_id
+            ),
             "show_release_source_links": app_config.get("SHOW_RELEASE_SOURCE_LINKS", True),
             "show_combined_selector": app_config.get(
                 "SHOW_COMBINED_SELECTOR", True, user_id=db_user_id

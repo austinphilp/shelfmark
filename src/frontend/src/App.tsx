@@ -55,6 +55,8 @@ import {
   getAdminUsers,
   getMetadataProviders,
   getMetadataSearchConfig,
+  getReleases,
+  fetchRequestPolicy,
   createRequests,
   isApiResponseError,
   updateSelfUser,
@@ -70,6 +72,7 @@ import type {
   ContentType,
   ButtonStateInfo,
   RequestPolicyMode,
+  RequestPolicyResponse,
   CreateRequestPayload,
   ActingAsUserSelection,
   MetadataProviderSummary,
@@ -95,6 +98,7 @@ import { isRecord } from './utils/objectHelpers';
 import { policyTrace } from './utils/policyTrace';
 import { buildQueryTargets, findQueryTarget, getDefaultQueryTargetKey } from './utils/queryTargets';
 import { buildReleaseDownloadPayload, type ReleaseDownloadOptions } from './utils/releasePayload';
+import { selectBestRelease } from './utils/releaseRanking';
 import { applyRequestNoteToPayload } from './utils/requestConfirmation';
 import { bookFromRequestData } from './utils/requestFulfil';
 import {
@@ -262,6 +266,24 @@ const AdminSettingsWarmupMount = () => {
   });
 
   return null;
+};
+
+const loadReleaseBookMetadata = async (book: Book): Promise<Book> => {
+  if (!book.provider || !book.provider_id) return book;
+  try {
+    const fullBook = await getMetadataBookInfo(book.provider, book.provider_id);
+    return {
+      ...book,
+      description: fullBook.description || book.description,
+      series_id: fullBook.series_id || book.series_id,
+      series_name: fullBook.series_name || book.series_name,
+      series_position: fullBook.series_position ?? book.series_position,
+      series_count: fullBook.series_count ?? book.series_count,
+    };
+  } catch (error) {
+    console.warn('Failed to load full book metadata, using search data:', error);
+    return book;
+  }
 };
 
 function App() {
@@ -1313,12 +1335,8 @@ function App() {
     ): Promise<void> => {
       const ebookRelease = selection.stagedEbook?.release;
       const audiobookRelease = selection.stagedAudiobook;
-      const ebookMode = ebookRelease
-        ? getSourceMode(ebookRelease.source, 'ebook')
-        : selection.ebookMode;
-      const audiobookMode = audiobookRelease
-        ? getSourceMode(audiobookRelease.source, 'audiobook')
-        : selection.audiobookMode;
+      const ebookMode = selection.ebookMode;
+      const audiobookMode = selection.audiobookMode;
 
       const buildRequestPayload = (
         release: Release | undefined,
@@ -1386,7 +1404,7 @@ function App() {
         openRequestConfirmation(requestPayloads[0], requestPayloads.slice(1), onBehalfOfUserId);
       }
     },
-    [executeReleaseDownload, getSourceMode, openRequestConfirmation],
+    [executeReleaseDownload, openRequestConfirmation],
   );
 
   const handleConfirmOnBehalfDownload = useCallback(async (): Promise<boolean> => {
@@ -1507,9 +1525,95 @@ function App() {
     }
   };
 
-  // Universal-mode "Get" action (open releases, request-book, or block by policy).
+  const resolveCombinedPolicyModes = async () => {
+    const latestPolicy = effectiveActingAsUser
+      ? await fetchRequestPolicy(effectiveActingAsUser.id)
+      : await refreshRequestPolicy({ force: true });
+    const effectiveIsAdmin = effectiveActingAsUser
+      ? false
+      : (latestPolicy?.is_admin ?? requestRoleIsAdmin);
+    return {
+      policy: latestPolicy,
+      effectiveIsAdmin,
+      ebookMode: resolveDefaultModeFromPolicy(latestPolicy, effectiveIsAdmin, 'ebook'),
+      audiobookMode: resolveDefaultModeFromPolicy(latestPolicy, effectiveIsAdmin, 'audiobook'),
+    };
+  };
+
+  const findBestRelease = async (
+    book: Book,
+    releaseContentType: ContentType,
+    policy: RequestPolicyResponse | null,
+    isAdmin: boolean,
+    releaseConfig: AppConfig | null,
+  ): Promise<Release | null> => {
+    if (!book.provider || !book.provider_id) {
+      showToast('This result cannot be searched for releases', 'error');
+      return null;
+    }
+
+    let response;
+    try {
+      response = await getReleases(
+        book.provider,
+        book.provider_id,
+        undefined,
+        book.title,
+        book.author,
+        undefined,
+        undefined,
+        releaseContentType,
+      );
+    } catch (error) {
+      showToast(getErrorMessage(error, `Failed to find ${releaseContentType} releases`), 'error');
+      return null;
+    }
+    const allowedReleases = response.releases.filter(
+      (release) =>
+        resolveSourceModeFromPolicy(policy, isAdmin, release.source, releaseContentType) !==
+        'blocked',
+    );
+    const preferences =
+      releaseContentType === 'audiobook'
+        ? (releaseConfig?.best_release_formats_audiobook ?? [])
+        : (releaseConfig?.best_release_formats_ebook ?? []);
+    const bestRelease = selectBestRelease(allowedReleases, preferences);
+    if (!bestRelease) {
+      const detail = response.errors?.[0];
+      showToast(detail || `No eligible ${releaseContentType} releases found`, 'error');
+    }
+    return bestRelease;
+  };
+
+  // Browse preserves the existing guided release picker.
+  const handleBrowseReleases = async (book: Book) => {
+    const releaseBookToOpen = await loadReleaseBookMetadata(book);
+    if (effectiveCombinedMode) {
+      let modes;
+      try {
+        modes = await resolveCombinedPolicyModes();
+      } catch (error) {
+        showToast(getErrorMessage(error, 'Failed to refresh request policy'), 'error');
+        return;
+      }
+      const selectionPhases = getCombinedSelectionPhases(modes);
+      setCombinedState({ phase: selectionPhases[0], ...modes });
+    } else {
+      setCombinedState(null);
+    }
+    policyTrace('universal.browse:open_release_modal', {
+      bookId: book.id,
+      contentType: toContentType(effectiveContentType),
+    });
+    setReleaseBook(releaseBookToOpen);
+  };
+
+  // Universal-mode Get searches all enabled sources and acts on the best release.
   const handleGetReleases = async (book: Book) => {
     let mode = getUniversalDefaultPolicyMode();
+    let latestPolicy = requestPolicy;
+    let effectiveIsAdmin = latestPolicy?.is_admin ?? requestRoleIsAdmin;
+    let releaseConfig = config;
     const normalizedContentType = toContentType(effectiveContentType);
     policyTrace('universal.get:start', {
       bookId: book.id,
@@ -1518,8 +1622,17 @@ function App() {
       isAdmin: requestRoleIsAdmin,
     });
     try {
-      const latestPolicy = await refreshRequestPolicy({ force: true });
-      const effectiveIsAdmin = latestPolicy?.is_admin ?? requestRoleIsAdmin;
+      if (effectiveActingAsUser) {
+        [latestPolicy, releaseConfig] = await Promise.all([
+          fetchRequestPolicy(effectiveActingAsUser.id),
+          getConfig(effectiveActingAsUser.id),
+        ]);
+      } else {
+        latestPolicy = await refreshRequestPolicy({ force: true });
+      }
+      effectiveIsAdmin = effectiveActingAsUser
+        ? false
+        : (latestPolicy?.is_admin ?? requestRoleIsAdmin);
       mode = resolveDefaultModeFromPolicy(latestPolicy, effectiveIsAdmin, effectiveContentType);
       policyTrace('universal.get:resolved', {
         bookId: book.id,
@@ -1537,24 +1650,32 @@ function App() {
         mode,
         message: error instanceof Error ? error.message : String(error),
       });
-    }
-
-    if (mode === 'blocked') {
-      policyTrace('universal.get:block', { bookId: book.id, contentType: normalizedContentType });
-      showToast('This title is unavailable by policy', 'error');
+      showToast(
+        getErrorMessage(
+          error,
+          effectiveActingAsUser
+            ? 'Failed to load target user preferences'
+            : 'Failed to refresh request policy',
+        ),
+        'error',
+      );
       return;
     }
 
-    // Combined mode is only available when both default content types are accessible.
     if (effectiveCombinedMode) {
-      const latestPolicy2 = await refreshRequestPolicy({ force: true }).catch(() => null);
-      const effectiveIsAdmin2 = latestPolicy2?.is_admin ?? requestRoleIsAdmin;
-      const ebookMode = resolveDefaultModeFromPolicy(latestPolicy2, effectiveIsAdmin2, 'ebook');
+      const releaseBookToUse = await loadReleaseBookMetadata(book);
+      const ebookMode = resolveDefaultModeFromPolicy(latestPolicy, effectiveIsAdmin, 'ebook');
       const audiobookMode = resolveDefaultModeFromPolicy(
-        latestPolicy2,
-        effectiveIsAdmin2,
+        latestPolicy,
+        effectiveIsAdmin,
         'audiobook',
       );
+
+      if (ebookMode === 'blocked' && audiobookMode === 'blocked') {
+        policyTrace('universal.get:block', { bookId: book.id, contentType: 'combined' });
+        showToast('This title is unavailable by policy', 'error');
+        return;
+      }
 
       if (ebookMode === 'request_book' && audiobookMode === 'request_book') {
         const ebookPayload: CreateRequestPayload = {
@@ -1567,24 +1688,85 @@ function App() {
           release_data: null,
           context: { source: '*', content_type: 'audiobook', request_level: 'book' },
         };
-        openRequestConfirmation(ebookPayload, [audiobookPayload]);
+        openRequestConfirmation(ebookPayload, [audiobookPayload], effectiveActingAsUser?.id);
         return;
       }
 
-      const selectionPhases = getCombinedSelectionPhases({ ebookMode, audiobookMode });
-      setCombinedState({
-        phase: selectionPhases[0],
-        ebookMode,
-        audiobookMode,
-      });
-    } else {
-      if (mode === 'request_book') {
-        policyTrace('universal.get:request_modal', {
-          bookId: book.id,
-          requestLevel: 'book',
-          contentType: normalizedContentType,
+      const [ebookRelease, audiobookRelease] = await Promise.all([
+        ebookMode === 'request_book' || ebookMode === 'blocked'
+          ? Promise.resolve(null)
+          : findBestRelease(
+              releaseBookToUse,
+              'ebook',
+              latestPolicy,
+              effectiveIsAdmin,
+              releaseConfig,
+            ),
+        audiobookMode === 'request_book' || audiobookMode === 'blocked'
+          ? Promise.resolve(null)
+          : findBestRelease(
+              releaseBookToUse,
+              'audiobook',
+              latestPolicy,
+              effectiveIsAdmin,
+              releaseConfig,
+            ),
+      ]);
+      if (
+        (ebookMode !== 'request_book' && ebookMode !== 'blocked' && !ebookRelease) ||
+        (audiobookMode !== 'request_book' && audiobookMode !== 'blocked' && !audiobookRelease)
+      ) {
+        return;
+      }
+
+      const selection: CombinedSelectionState = {
+        phase: ebookMode === 'request_book' ? 'audiobook' : 'ebook',
+        ebookMode: ebookRelease
+          ? resolveSourceModeFromPolicy(
+              latestPolicy,
+              effectiveIsAdmin,
+              ebookRelease.source,
+              'ebook',
+            )
+          : ebookMode,
+        audiobookMode: audiobookRelease
+          ? resolveSourceModeFromPolicy(
+              latestPolicy,
+              effectiveIsAdmin,
+              audiobookRelease.source,
+              'audiobook',
+            )
+          : audiobookMode,
+        stagedEbook: ebookRelease ? { book: releaseBookToUse, release: ebookRelease } : undefined,
+        stagedAudiobook: audiobookRelease ?? undefined,
+      };
+      if (effectiveActingAsUser) {
+        setPendingOnBehalfDownload({
+          type: 'combined',
+          book: releaseBookToUse,
+          combinedState: selection,
+          actingAsUser: effectiveActingAsUser,
         });
-        openRequestConfirmation({
+        return;
+      }
+      await executeCombinedAction(releaseBookToUse, selection);
+      return;
+    }
+
+    if (mode === 'blocked') {
+      policyTrace('universal.get:block', { bookId: book.id, contentType: normalizedContentType });
+      showToast('This title is unavailable by policy', 'error');
+      return;
+    }
+
+    if (mode === 'request_book') {
+      policyTrace('universal.get:request_modal', {
+        bookId: book.id,
+        requestLevel: 'book',
+        contentType: normalizedContentType,
+      });
+      openRequestConfirmation(
+        {
           book_data: buildMetadataBookRequestData(book, normalizedContentType),
           release_data: null,
           context: {
@@ -1592,42 +1774,33 @@ function App() {
             content_type: normalizedContentType,
             request_level: 'book',
           },
-        });
-        return;
-      }
+        },
+        [],
+        effectiveActingAsUser?.id,
+      );
+      return;
     }
 
-    if (book.provider && book.provider_id) {
-      try {
-        policyTrace('universal.get:open_release_modal', {
-          bookId: book.id,
-          contentType: normalizedContentType,
-        });
-        const fullBook = await getMetadataBookInfo(book.provider, book.provider_id);
-        setReleaseBook({
-          ...book,
-          description: fullBook.description || book.description,
-          series_id: fullBook.series_id || book.series_id,
-          series_name: fullBook.series_name,
-          series_position: fullBook.series_position,
-          series_count: fullBook.series_count,
-        });
-      } catch (error) {
-        console.error('Failed to load book description, using search data:', error);
-        policyTrace('universal.get:open_release_modal_fallback', {
-          bookId: book.id,
-          contentType: normalizedContentType,
-          message: error instanceof Error ? error.message : String(error),
-        });
-        setReleaseBook(book);
-      }
-    } else {
-      policyTrace('universal.get:open_release_modal_no_provider', {
-        bookId: book.id,
-        contentType: normalizedContentType,
+    const releaseBookToUse = await loadReleaseBookMetadata(book);
+    const bestRelease = await findBestRelease(
+      releaseBookToUse,
+      normalizedContentType,
+      latestPolicy,
+      effectiveIsAdmin,
+      releaseConfig,
+    );
+    if (!bestRelease) return;
+    if (effectiveActingAsUser) {
+      setPendingOnBehalfDownload({
+        type: 'release',
+        book: releaseBookToUse,
+        release: bestRelease,
+        releaseContentType: normalizedContentType,
+        actingAsUser: effectiveActingAsUser,
       });
-      setReleaseBook(book);
+      return;
     }
+    await executeReleaseDownload(releaseBookToUse, bestRelease, normalizedContentType);
   };
 
   // Handle download from ReleaseModal (universal mode release rows).
@@ -2572,6 +2745,7 @@ function App() {
             onDetails={handleShowDetails}
             onDownload={handleDownload}
             onGetReleases={handleGetReleases}
+            onBrowseReleases={handleBrowseReleases}
             getButtonState={getDirectActionButtonState}
             getUniversalButtonState={getUniversalActionButtonState}
             sortValue={visibleResultsSort}
@@ -2624,7 +2798,7 @@ function App() {
               onShowToast={showToast}
               onFindDownloads={(book) => {
                 setSelectedBook(null);
-                void handleGetReleases(book);
+                void handleBrowseReleases(book);
               }}
               onSearchSeries={canSearchSeriesForBook(selectedBook) ? handleSearchSeries : undefined}
               buttonState={

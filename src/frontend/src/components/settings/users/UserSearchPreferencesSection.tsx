@@ -2,12 +2,15 @@ import type { DeliveryPreferencesResponse } from '../../../services/api';
 import type {
   HeadingFieldConfig,
   MultiSelectFieldConfig,
+  OrderableListFieldConfig,
+  OrderableListItem,
   SelectFieldConfig,
 } from '../../../types/settings';
-import { HeadingField, MultiSelectField, SelectField } from '../fields';
+import { HeadingField, MultiSelectField, OrderableListField, SelectField } from '../fields';
 import { FieldWrapper } from '../shared';
 import {
   getFieldByKey,
+  isRecord,
   resolveListOverride,
   toNormalizedLowercaseTextValue,
   toTextValue,
@@ -27,7 +30,9 @@ type SearchSettingKey =
   | 'METADATA_PROVIDER'
   | 'METADATA_PROVIDER_AUDIOBOOK'
   | 'DEFAULT_RELEASE_SOURCE'
-  | 'DEFAULT_RELEASE_SOURCE_AUDIOBOOK';
+  | 'DEFAULT_RELEASE_SOURCE_AUDIOBOOK'
+  | 'BEST_RELEASE_FORMATS_EBOOK'
+  | 'BEST_RELEASE_FORMATS_AUDIOBOOK';
 
 const fallbackSearchModeField: SelectFieldConfig = {
   type: 'SelectField',
@@ -87,6 +92,24 @@ const fallbackBookLanguageField: MultiSelectFieldConfig = {
   options: [],
 };
 
+const fallbackEbookFormatPriorityField: OrderableListFieldConfig = {
+  type: 'OrderableListField',
+  key: 'BEST_RELEASE_FORMATS_EBOOK',
+  label: 'Preferred Book Formats',
+  description: 'Formats used by Get, in priority order.',
+  value: [],
+  options: [],
+};
+
+const fallbackAudiobookFormatPriorityField: OrderableListFieldConfig = {
+  type: 'OrderableListField',
+  key: 'BEST_RELEASE_FORMATS_AUDIOBOOK',
+  label: 'Preferred Audiobook Formats',
+  description: 'Formats used by Get, in priority order.',
+  value: [],
+  options: [],
+};
+
 const searchHeading: HeadingFieldConfig = {
   type: 'HeadingField',
   key: 'search_preferences_heading',
@@ -102,6 +125,16 @@ const normalizeSearchMode = (value: unknown): 'direct' | 'universal' => {
 
 const toStringValue = (value: unknown): string => {
   return toTextValue(value);
+};
+
+const toFormatPreferences = (value: unknown): OrderableListItem[] => {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((item) => {
+    if (!isRecord(item) || typeof item.id !== 'string' || typeof item.enabled !== 'boolean') {
+      return [];
+    }
+    return [{ id: item.id, enabled: item.enabled }];
+  });
 };
 
 export const UserSearchPreferencesSection = ({
@@ -140,12 +173,42 @@ export const UserSearchPreferencesSection = ({
     fallbackDefaultAudiobookReleaseSourceField,
   );
   const bookLanguageField = getFieldByKey(fields, 'BOOK_LANGUAGE', fallbackBookLanguageField);
+  const ebookFormatPriorityField = getFieldByKey(
+    fields,
+    'BEST_RELEASE_FORMATS_EBOOK',
+    fallbackEbookFormatPriorityField,
+  );
+  const audiobookFormatPriorityField = getFieldByKey(
+    fields,
+    'BEST_RELEASE_FORMATS_AUDIOBOOK',
+    fallbackAudiobookFormatPriorityField,
+  );
 
   const { value: bookLanguageValue, isOverridden: isBookLanguageOverridden } = resolveListOverride(
     userSettings.BOOK_LANGUAGE,
     globalValues.BOOK_LANGUAGE,
     Object.prototype.hasOwnProperty.call(userSettings, 'BOOK_LANGUAGE'),
   );
+  const globalEbookFormatPriority = toFormatPreferences(globalValues.BEST_RELEASE_FORMATS_EBOOK);
+  const globalAudiobookFormatPriority = toFormatPreferences(
+    globalValues.BEST_RELEASE_FORMATS_AUDIOBOOK,
+  );
+  const userEbookFormatPriority = toFormatPreferences(userSettings.BEST_RELEASE_FORMATS_EBOOK);
+  const userAudiobookFormatPriority = toFormatPreferences(
+    userSettings.BEST_RELEASE_FORMATS_AUDIOBOOK,
+  );
+  const isEbookFormatPriorityOverridden =
+    Object.prototype.hasOwnProperty.call(userSettings, 'BEST_RELEASE_FORMATS_EBOOK') &&
+    JSON.stringify(userEbookFormatPriority) !== JSON.stringify(globalEbookFormatPriority);
+  const isAudiobookFormatPriorityOverridden =
+    Object.prototype.hasOwnProperty.call(userSettings, 'BEST_RELEASE_FORMATS_AUDIOBOOK') &&
+    JSON.stringify(userAudiobookFormatPriority) !== JSON.stringify(globalAudiobookFormatPriority);
+  const ebookFormatPriorityValue = isEbookFormatPriorityOverridden
+    ? userEbookFormatPriority
+    : globalEbookFormatPriority;
+  const audiobookFormatPriorityValue = isAudiobookFormatPriorityOverridden
+    ? userAudiobookFormatPriority
+    : globalAudiobookFormatPriority;
 
   const isOverridden = (key: SearchSettingKey): boolean => {
     if (
@@ -200,6 +263,12 @@ export const UserSearchPreferencesSection = ({
     preferenceKeySet.has('DEFAULT_RELEASE_SOURCE_AUDIOBOOK');
   const canOverrideBookLanguage =
     isUserOverridable('BOOK_LANGUAGE') && preferenceKeySet.has('BOOK_LANGUAGE');
+  const canOverrideEbookFormatPriority =
+    isUserOverridable('BEST_RELEASE_FORMATS_EBOOK') &&
+    preferenceKeySet.has('BEST_RELEASE_FORMATS_EBOOK');
+  const canOverrideAudiobookFormatPriority =
+    isUserOverridable('BEST_RELEASE_FORMATS_AUDIOBOOK') &&
+    preferenceKeySet.has('BEST_RELEASE_FORMATS_AUDIOBOOK');
 
   if (
     !canOverrideSearchMode &&
@@ -207,7 +276,9 @@ export const UserSearchPreferencesSection = ({
     !canOverrideMetadataProvider &&
     !canOverrideAudiobookMetadataProvider &&
     !canOverrideDefaultReleaseSource &&
-    !canOverrideDefaultAudiobookReleaseSource
+    !canOverrideDefaultAudiobookReleaseSource &&
+    !canOverrideEbookFormatPriority &&
+    !canOverrideAudiobookFormatPriority
   ) {
     return null;
   }
@@ -347,6 +418,44 @@ export const UserSearchPreferencesSection = ({
               }))
             }
             disabled={Boolean(defaultAudiobookReleaseSourceField.fromEnv)}
+          />
+        </FieldWrapper>
+      )}
+
+      {effectiveSearchMode === 'universal' && canOverrideEbookFormatPriority && (
+        <FieldWrapper
+          field={ebookFormatPriorityField}
+          resetAction={
+            isEbookFormatPriorityOverridden
+              ? { onClick: () => resetKeys(['BEST_RELEASE_FORMATS_EBOOK']) }
+              : undefined
+          }
+        >
+          <OrderableListField
+            field={ebookFormatPriorityField}
+            value={ebookFormatPriorityValue}
+            onChange={(value) =>
+              setUserSettings((prev) => ({ ...prev, BEST_RELEASE_FORMATS_EBOOK: value }))
+            }
+          />
+        </FieldWrapper>
+      )}
+
+      {effectiveSearchMode === 'universal' && canOverrideAudiobookFormatPriority && (
+        <FieldWrapper
+          field={audiobookFormatPriorityField}
+          resetAction={
+            isAudiobookFormatPriorityOverridden
+              ? { onClick: () => resetKeys(['BEST_RELEASE_FORMATS_AUDIOBOOK']) }
+              : undefined
+          }
+        >
+          <OrderableListField
+            field={audiobookFormatPriorityField}
+            value={audiobookFormatPriorityValue}
+            onChange={(value) =>
+              setUserSettings((prev) => ({ ...prev, BEST_RELEASE_FORMATS_AUDIOBOOK: value }))
+            }
           />
         </FieldWrapper>
       )}

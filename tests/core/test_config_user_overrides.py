@@ -155,7 +155,12 @@ def test_build_user_preferences_payload_carries_the_language_default():
     payload = build_user_preferences_payload(user_db, 7, "search_mode")
 
     assert payload["tab"] == "search_mode"
-    assert {"SEARCH_MODE", "BOOK_LANGUAGE"}.issubset(payload["keys"])
+    assert {
+        "SEARCH_MODE",
+        "BOOK_LANGUAGE",
+        "BEST_RELEASE_FORMATS_EBOOK",
+        "BEST_RELEASE_FORMATS_AUDIOBOOK",
+    }.issubset(payload["keys"])
     assert payload["userOverrides"] == {"BOOK_LANGUAGE": ["de", "en"]}
     assert payload["effective"]["BOOK_LANGUAGE"] == {
         "value": ["de", "en"],
@@ -165,3 +170,5 @@ def test_build_user_preferences_payload_carries_the_language_default():
     fields_by_key = {field["key"]: field for field in payload["fields"]}
     assert fields_by_key["BOOK_LANGUAGE"]["type"] == "MultiSelectField"
     assert fields_by_key["BOOK_LANGUAGE"]["options"]
+    assert fields_by_key["BEST_RELEASE_FORMATS_EBOOK"]["type"] == "OrderableListField"
+    assert fields_by_key["BEST_RELEASE_FORMATS_AUDIOBOOK"]["type"] == "OrderableListField"

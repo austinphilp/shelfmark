@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -47,6 +48,14 @@ def test_config_endpoint_uses_user_scope_and_runtime_flags(main_module, client):
             "METADATA_PROVIDER_AUDIOBOOK": "",
             "DEFAULT_RELEASE_SOURCE": "prowlarr",
             "DEFAULT_RELEASE_SOURCE_AUDIOBOOK": "audiobookbay",
+            "BEST_RELEASE_FORMATS_EBOOK": [
+                {"id": "epub", "enabled": True},
+                {"id": "pdf", "enabled": False},
+            ],
+            "BEST_RELEASE_FORMATS_AUDIOBOOK": [
+                {"id": "m4b", "enabled": True},
+                {"id": "mp3", "enabled": True},
+            ],
             "DOWNLOAD_TO_BROWSER_CONTENT_TYPES": ["book", "audiobook"],
             "BOOK_LANGUAGE": ["de", "en"],
             "DEFAULT_CONTENT_TYPE": "audiobook",
@@ -76,6 +85,8 @@ def test_config_endpoint_uses_user_scope_and_runtime_flags(main_module, client):
     assert data["metadata_search_fields"] == ["field-a"]
     assert data["default_release_source"] == "prowlarr"
     assert data["default_release_source_audiobook"] == "audiobookbay"
+    assert data["best_release_formats_ebook"][0] == {"id": "epub", "enabled": True}
+    assert data["best_release_formats_audiobook"][0] == {"id": "m4b", "enabled": True}
     assert data["download_to_browser_content_types"] == ["book", "audiobook"]
     assert data["default_language"] == ["de", "en"]
     assert data["default_content_type"] == "audiobook"
@@ -87,6 +98,36 @@ def test_config_endpoint_uses_user_scope_and_runtime_flags(main_module, client):
     assert ("DOWNLOAD_TO_BROWSER_CONTENT_TYPES", 42) in calls
     assert ("BOOK_LANGUAGE", 42) in calls
     assert ("DEFAULT_CONTENT_TYPE", 42) in calls
+    assert ("BEST_RELEASE_FORMATS_EBOOK", 42) in calls
+    assert ("BEST_RELEASE_FORMATS_AUDIOBOOK", 42) in calls
+
+
+def test_admin_can_load_target_users_release_preferences(main_module, client):
+    target = main_module.user_db.create_user(username=f"target-{uuid.uuid4().hex[:8]}")
+    admin = main_module.user_db.create_user(username=f"admin-{uuid.uuid4().hex[:8]}", role="admin")
+    _set_session(client, user_id=admin["username"], db_user_id=admin["id"], is_admin=True)
+    preference_calls: list[tuple[str, int | None]] = []
+
+    def fake_get(key, default=None, user_id=None):
+        if key.startswith("BEST_RELEASE_FORMATS_"):
+            preference_calls.append((key, user_id))
+        return default
+
+    with (
+        patch.object(main_module.app_config, "get", side_effect=fake_get),
+        patch("shelfmark.config.env._is_config_dir_writable", return_value=True),
+        patch("shelfmark.core.onboarding.is_onboarding_complete", return_value=True),
+    ):
+        resp = client.get(
+            "/api/config",
+            query_string={"on_behalf_of_user_id": target["id"]},
+        )
+
+    assert resp.status_code == 200
+    assert preference_calls == [
+        ("BEST_RELEASE_FORMATS_EBOOK", target["id"]),
+        ("BEST_RELEASE_FORMATS_AUDIOBOOK", target["id"]),
+    ]
 
 
 def test_config_endpoint_falls_back_to_audiobook_metadata_provider(main_module, client):

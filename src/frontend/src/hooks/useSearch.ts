@@ -5,6 +5,7 @@ import { DEFAULT_SUPPORTED_FORMATS } from '../data/languages';
 import { searchBooks, searchMetadata, AuthenticationError } from '../services/api';
 import type { Book, AppConfig, AdvancedFilterState, ContentType, SearchMode } from '../types';
 import { LANGUAGE_OPTION_DEFAULT } from '../utils/languageFilters';
+import { mergeDuplicateMetadataBooks } from '../utils/metadataBookMerge';
 import { describeSearchFailure } from '../utils/searchFailureMessage';
 
 const DEFAULT_FORMAT_SELECTION = DEFAULT_SUPPORTED_FORMATS;
@@ -239,7 +240,7 @@ export function useSearch(options: UseSearchOptions): UseSearchReturn {
             providerOverride,
           );
           if (result.books.length > 0) {
-            setBooks(result.books);
+            setBooks(mergeDuplicateMetadataBooks([], result.books));
             setHasMore(result.hasMore);
             setTotalFound(result.totalFound);
             setResultsSourceUrl(result.sourceUrl);
@@ -383,7 +384,7 @@ export function useSearch(options: UseSearchOptions): UseSearchReturn {
           providerOverride,
         );
         if (result.books.length > 0) {
-          setBooks((prev) => [...prev, ...result.books]);
+          setBooks((prev) => mergeDuplicateMetadataBooks(prev, result.books));
           setHasMore(result.hasMore);
           setCurrentPage(nextPage);
         } else {

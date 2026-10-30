@@ -1455,6 +1455,8 @@ class TestUnrecognizedFormatOnRelease:
             enable_format_detection=True,
         )
         assert release.format is None
+        assert release.seeders == 800
+        assert release.leechers == 0
         assert release.extra["formats"] is None
         assert release.extra["unrecognized_formats"] == ["avi"]
 

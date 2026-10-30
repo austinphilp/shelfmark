@@ -633,8 +633,13 @@ export const retryDownload = async (id: string): Promise<void> => {
   await fetchJSON(`${API.retryDownload}/${encodeURIComponent(id)}/retry`, { method: 'POST' });
 };
 
-export const getConfig = async (): Promise<AppConfig> => {
-  const config = await fetchJSON<AppConfig>(API.config);
+export const getConfig = async (onBehalfOfUserId?: number): Promise<AppConfig> => {
+  const query = new URLSearchParams();
+  if (onBehalfOfUserId !== undefined) {
+    query.set('on_behalf_of_user_id', String(onBehalfOfUserId));
+  }
+  const suffix = query.size > 0 ? `?${query.toString()}` : '';
+  const config = await fetchJSON<AppConfig>(`${API.config}${suffix}`);
   setSearchTimeoutFromConfig(config.release_search_timeout);
   return config;
 };
@@ -669,8 +674,15 @@ export interface ActivityHistoryItem {
   source_id: string | null;
 }
 
-export const fetchRequestPolicy = async (): Promise<RequestPolicyResponse> => {
-  return fetchJSON<RequestPolicyResponse>(API.requestPolicy);
+export const fetchRequestPolicy = async (
+  onBehalfOfUserId?: number,
+): Promise<RequestPolicyResponse> => {
+  const query = new URLSearchParams();
+  if (onBehalfOfUserId !== undefined) {
+    query.set('on_behalf_of_user_id', String(onBehalfOfUserId));
+  }
+  const suffix = query.size > 0 ? `?${query.toString()}` : '';
+  return fetchJSON<RequestPolicyResponse>(`${API.requestPolicy}${suffix}`);
 };
 
 export const createRequests = async (

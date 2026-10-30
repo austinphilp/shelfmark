@@ -14,6 +14,7 @@ interface ListViewProps {
   onDetails: (id: string) => Promise<void>;
   onDownload: (book: Book) => Promise<void>;
   onGetReleases: (book: Book) => Promise<void>;
+  onBrowseReleases: (book: Book) => Promise<void>;
   getButtonState: (bookId: string) => ButtonStateInfo;
   getUniversalButtonState: (bookId: string) => ButtonStateInfo;
   showSeriesPosition?: boolean;
@@ -85,6 +86,7 @@ export const ListView = ({
   onDetails,
   onDownload,
   onGetReleases,
+  onBrowseReleases,
   getButtonState,
   getUniversalButtonState,
   showSeriesPosition = false,
@@ -92,7 +94,6 @@ export const ListView = ({
 }: ListViewProps) => {
   const { searchMode } = useSearchMode();
   const [detailsLoadingId, setDetailsLoadingId] = useState<string | null>(null);
-  const [releasesLoadingId, setReleasesLoadingId] = useState<string | null>(null);
   const [openDropdownBookId, setOpenDropdownBookId] = useState<string | null>(null);
 
   if (books.length === 0) {
@@ -105,15 +106,6 @@ export const ListView = ({
       await onDetails(bookId);
     } finally {
       setDetailsLoadingId((current) => (current === bookId ? null : current));
-    }
-  };
-
-  const handleGetReleases = async (book: Book) => {
-    setReleasesLoadingId(book.id);
-    try {
-      await onGetReleases(book);
-    } finally {
-      setReleasesLoadingId((current) => (current === book.id ? null : current));
     }
   };
 
@@ -341,10 +333,8 @@ export const ListView = ({
                     book={book}
                     buttonState={buttonState}
                     onDownload={onDownload}
-                    onGetReleases={(selectedBook) => {
-                      void handleGetReleases(selectedBook);
-                    }}
-                    isLoadingReleases={releasesLoadingId === book.id}
+                    onGetReleases={onGetReleases}
+                    onBrowseReleases={onBrowseReleases}
                     variant="icon"
                     size="md"
                   />

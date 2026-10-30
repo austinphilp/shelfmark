@@ -8,6 +8,11 @@ that talks to /api/admin/users endpoints.
 from typing import Any
 
 from shelfmark.core.languages import normalize_language
+from shelfmark.core.release_preferences import (
+    AUDIOBOOK_FORMAT_PRIORITY,
+    EBOOK_FORMAT_PRIORITY,
+    normalize_format_priority,
+)
 from shelfmark.core.request_policy import (
     get_source_content_type_capabilities,
     parse_policy_mode,
@@ -90,6 +95,8 @@ SEARCH_PREFERENCE_VALIDATABLE_KEYS = {
     "BOOK_LANGUAGE",
     "DEFAULT_RELEASE_SOURCE",
     "DEFAULT_RELEASE_SOURCE_AUDIOBOOK",
+    "BEST_RELEASE_FORMATS_EBOOK",
+    "BEST_RELEASE_FORMATS_AUDIOBOOK",
     *_SEARCH_PREFERENCE_BOOLEAN_KEYS,
     *_SEARCH_PREFERENCE_PROVIDER_KEYS,
 }
@@ -226,6 +233,20 @@ def validate_search_preference_value(key: str, value: Any) -> tuple[Any, str | N
 
     if key == "BOOK_LANGUAGE":
         return _validate_book_languages(value)
+
+    if key == "BEST_RELEASE_FORMATS_EBOOK":
+        return normalize_format_priority(
+            value,
+            key=key,
+            allowed_formats=EBOOK_FORMAT_PRIORITY,
+        )
+
+    if key == "BEST_RELEASE_FORMATS_AUDIOBOOK":
+        return normalize_format_priority(
+            value,
+            key=key,
+            allowed_formats=AUDIOBOOK_FORMAT_PRIORITY,
+        )
 
     normalized_value = str(value).strip()
 

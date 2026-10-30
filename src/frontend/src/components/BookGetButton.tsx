@@ -11,6 +11,7 @@ interface BookGetButtonProps {
   onGetReleases: (book: Book) => void;
   buttonState?: ButtonStateInfo;
   isLoading?: boolean;
+  disabled?: boolean;
   size?: ButtonSize;
   variant?: ButtonVariant;
   fullWidth?: boolean;
@@ -43,6 +44,7 @@ export const BookGetButton = ({
   onGetReleases,
   buttonState,
   isLoading = false,
+  disabled = false,
   size = 'md',
   variant = 'default',
   fullWidth = false,
@@ -65,7 +67,7 @@ export const BookGetButton = ({
   const showSpinner = (isInProgress && !showCircularProgress) || isLoading;
 
   // Disable button while loading metadata
-  const isDisabled = isLoading || isBlocked;
+  const isDisabled = disabled || isLoading || isBlocked;
 
   // Determine button styling based on state
   const getButtonClasses = () => {
@@ -88,10 +90,8 @@ export const BookGetButton = ({
       // Show progress state but keep it clickable
       return isIconVariant ? 'bg-sky-600 text-white' : 'bg-sky-600 hover:bg-sky-700';
     }
-    // Default state - icon variant has no background
-    return isIconVariant
-      ? 'text-gray-600 dark:text-gray-200 hover-action'
-      : 'bg-emerald-600 hover:bg-emerald-700';
+    // Get is the primary action in both labeled and icon layouts.
+    return isIconVariant ? 'bg-sky-700 text-white hover:bg-sky-800' : 'bg-sky-700 hover:bg-sky-800';
   };
 
   const handleClick = () => {
@@ -186,11 +186,11 @@ export const BookGetButton = ({
     return (
       <button
         type="button"
-        className={`flex items-center justify-center rounded-full transition-all duration-200 focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 focus-visible:outline-hidden ${sizeClass} ${getButtonClasses()} ${className}`.trim()}
+        className={`flex items-center justify-center rounded-full transition-all duration-200 focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2 focus-visible:outline-hidden ${sizeClass} ${getButtonClasses()} ${className}`.trim()}
         onClick={handleClick}
         disabled={isDisabled}
         style={style}
-        aria-label={`${getDisplayText()} releases for ${book.title}`}
+        aria-label={`${getDisplayText()} ${book.title}`}
       >
         {renderIcon()}
       </button>
@@ -200,11 +200,11 @@ export const BookGetButton = ({
   return (
     <button
       type="button"
-      className={`inline-flex items-center justify-center gap-1.5 rounded-sm text-white transition-all duration-200 focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 focus-visible:outline-hidden ${sizeClass} ${widthClasses} ${getButtonClasses()} ${className}`.trim()}
+      className={`inline-flex items-center justify-center gap-1.5 rounded-sm text-white transition-all duration-200 focus-visible:ring-2 focus-visible:ring-sky-500 focus-visible:ring-offset-2 focus-visible:outline-hidden ${sizeClass} ${widthClasses} ${getButtonClasses()} ${className}`.trim()}
       onClick={handleClick}
       disabled={isDisabled}
       style={style}
-      aria-label={`${getDisplayText()} releases for ${book.title}`}
+      aria-label={`${getDisplayText()} ${book.title}`}
     >
       {renderIcon()}
       <span>{getDisplayText()}</span>

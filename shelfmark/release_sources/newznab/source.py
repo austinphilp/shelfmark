@@ -253,6 +253,7 @@ def _newznab_result_to_release(
         protocol=protocol,
         indexer=indexer,
         seeders=seeders if is_torrent else None,
+        leechers=leechers if is_torrent else None,
         peers=peers_display,
         content_type=_resolve_content_type(categories, content_type, searched_categories),
         extra={

@@ -22,6 +22,7 @@ interface ResultsSectionProps {
   onDetails: (id: string) => Promise<void>;
   onDownload: (book: Book) => Promise<void>;
   onGetReleases: (book: Book) => Promise<void>;
+  onBrowseReleases: (book: Book) => Promise<void>;
   getButtonState: (bookId: string) => ButtonStateInfo;
   getUniversalButtonState: (bookId: string) => ButtonStateInfo;
   sortValue: string;
@@ -45,6 +46,7 @@ export const ResultsSection = ({
   onDetails,
   onDownload,
   onGetReleases,
+  onBrowseReleases,
   getButtonState,
   getUniversalButtonState,
   sortValue,
@@ -235,6 +237,7 @@ export const ResultsSection = ({
           onDetails={onDetails}
           onDownload={onDownload}
           onGetReleases={onGetReleases}
+          onBrowseReleases={onBrowseReleases}
           getButtonState={getButtonState}
           getUniversalButtonState={getUniversalButtonState}
           showSeriesPosition={sortValue === 'series_order'}
@@ -261,6 +264,7 @@ export const ResultsSection = ({
                 onDetails={onDetails}
                 onDownload={onDownload}
                 onGetReleases={onGetReleases}
+                onBrowseReleases={onBrowseReleases}
                 buttonState={buttonState}
                 animationDelay={animationDelay}
                 showSeriesPosition={sortValue === 'series_order'}
@@ -273,6 +277,7 @@ export const ResultsSection = ({
                 onDetails={onDetails}
                 onDownload={onDownload}
                 onGetReleases={onGetReleases}
+                onBrowseReleases={onBrowseReleases}
                 buttonState={buttonState}
                 showDetailsButton={!isDesktop}
                 animationDelay={animationDelay}

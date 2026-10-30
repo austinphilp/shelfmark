@@ -288,6 +288,11 @@ export interface LibraryOwnership {
 
 export type BooksOutputMode = 'folder' | 'booklore' | 'email';
 
+export interface FormatPreference {
+  id: string;
+  enabled: boolean;
+}
+
 export interface AppConfig {
   calibre_web_url: string;
   audiobook_library_url: string;
@@ -305,6 +310,8 @@ export interface AppConfig {
   metadata_search_fields: MetadataSearchField[];
   default_release_source?: string; // Default tab in ReleaseModal (e.g., 'direct_download')
   default_release_source_audiobook?: string; // Default tab in ReleaseModal for audiobooks
+  best_release_formats_ebook: FormatPreference[];
+  best_release_formats_audiobook: FormatPreference[];
   show_release_source_links: boolean;
   show_combined_selector: boolean;
   force_combined_search: boolean;
@@ -477,6 +484,7 @@ export interface Release {
   protocol?: 'http' | 'torrent' | 'nzb' | 'dcc';
   indexer?: string; // Display name for the source/indexer
   seeders?: number; // For torrents
+  leechers?: number; // For torrents
   peers?: string; // For torrents: "seeders/leechers" display string
   content_type?: string; // "ebook", "audiobook", or "book"
   extra?: Record<string, unknown>; // Source-specific metadata

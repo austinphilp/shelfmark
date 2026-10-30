@@ -372,6 +372,44 @@ def test_on_save_users_normalizes_search_mode_override():
     assert result["values"]["SEARCH_MODE"] == "universal"
 
 
+def test_on_save_users_normalizes_format_priority_and_appends_missing_formats():
+    result = users_settings_module._on_save_users(
+        {
+            "BEST_RELEASE_FORMATS_EBOOK": [
+                {"id": " PDF ", "enabled": True},
+                {"id": "epub", "enabled": False},
+            ]
+        }
+    )
+
+    assert result["error"] is False
+    normalized = result["values"]["BEST_RELEASE_FORMATS_EBOOK"]
+    assert normalized[:2] == [
+        {"id": "pdf", "enabled": True},
+        {"id": "epub", "enabled": False},
+    ]
+    assert {item["id"] for item in normalized} >= {"azw3", "mobi", "rar"}
+
+
+def test_on_save_users_rejects_invalid_format_priority_entries():
+    duplicate = users_settings_module._on_save_users(
+        {
+            "BEST_RELEASE_FORMATS_AUDIOBOOK": [
+                {"id": "m4b", "enabled": True},
+                {"id": "m4b", "enabled": False},
+            ]
+        }
+    )
+    unsupported = users_settings_module._on_save_users(
+        {"BEST_RELEASE_FORMATS_EBOOK": [{"id": "exe", "enabled": True}]}
+    )
+
+    assert duplicate["error"] is True
+    assert "duplicate format: m4b" in duplicate["message"]
+    assert unsupported["error"] is True
+    assert "unsupported format: exe" in unsupported["message"]
+
+
 def test_on_save_users_rejects_invalid_metadata_provider_override(monkeypatch):
     monkeypatch.setattr(
         "shelfmark.metadata_providers.is_provider_registered",

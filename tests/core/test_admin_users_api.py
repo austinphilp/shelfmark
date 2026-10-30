@@ -1395,6 +1395,8 @@ class TestAdminSearchPreferences:
             "METADATA_PROVIDER_COMBINED",
             "DEFAULT_RELEASE_SOURCE",
             "DEFAULT_RELEASE_SOURCE_AUDIOBOOK",
+            "BEST_RELEASE_FORMATS_EBOOK",
+            "BEST_RELEASE_FORMATS_AUDIOBOOK",
             "SHOW_SERIES_COLUMN",
             "SHOW_NARRATOR_COLUMN",
             "SHOW_BITRATE_COLUMN",

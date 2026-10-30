@@ -1,4 +1,5 @@
 import type { AdminUser } from '../../../services/api';
+import type { OrderableListItem } from '../../../types/settings';
 
 export interface PerUserSettings {
   [key: string]: unknown;
@@ -15,6 +16,8 @@ export interface PerUserSettings {
   METADATA_PROVIDER_AUDIOBOOK?: string;
   DEFAULT_RELEASE_SOURCE?: string;
   DEFAULT_RELEASE_SOURCE_AUDIOBOOK?: string;
+  BEST_RELEASE_FORMATS_EBOOK?: OrderableListItem[];
+  BEST_RELEASE_FORMATS_AUDIOBOOK?: OrderableListItem[];
   USER_NOTIFICATION_ROUTES?: Array<Record<string, unknown>>;
   REQUESTS_ENABLED?: boolean;
   REQUEST_POLICY_DEFAULT_EBOOK?: string;

@@ -659,6 +659,7 @@ def _prowlarr_result_to_release(
         ),
         indexer=indexer,
         seeders=seeders if is_torrent else None,
+        leechers=leechers if is_torrent else None,
         peers=peers_display,
         content_type=_detect_content_type_from_categories(categories, search_content_type),
         extra={

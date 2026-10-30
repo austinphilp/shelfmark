@@ -74,6 +74,7 @@ class Release:
     protocol: ReleaseProtocol | None = None
     indexer: str | None = None  # Source name for display
     seeders: int | None = None  # For torrents
+    leechers: int | None = None  # For torrents; used with seeders for availability ranking
     peers: str | None = None  # For torrents: "seeders/leechers" display string
     content_type: str | None = None  # "ebook" or "audiobook" - preserved from search
     extra: dict = field(default_factory=dict)  # Source-specific metadata
