@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from shelfmark.core.search_plan import ReleaseSearchPlan
     from shelfmark.download.postprocess.packs import PackFile
 
+from shelfmark.core.logger import redact_secrets
 from shelfmark.metadata_providers import BookMetadata
 
 
@@ -25,10 +26,20 @@ class ReleaseProtocol(StrEnum):
     TORRENT = "torrent"  # BitTorrent
     NZB = "nzb"  # Usenet NZB
     DCC = "dcc"  # IRC DCC
+    SOULSEEK = "soulseek"  # Soulseek peer transfer (via slskd)
 
 
 class SourceUnavailableError(Exception):
-    """Raised when a source is configured but currently unreachable."""
+    """Raised when a source is configured but currently unreachable.
+
+    The message is shown to whoever ran the search, and it is usually built from a requests
+    exception whose text carries the request URL. A source that puts its key in the query
+    string (Jackett's ``apikey=``) would hand that key to every user, so credentials are
+    masked here for every source rather than at each place that raises.
+    """
+
+    def __init__(self, message: object = "") -> None:
+        super().__init__(redact_secrets(str(message)))
 
 
 @dataclass
@@ -477,6 +488,22 @@ class DownloadHandler(ABC):
         """
         return None
 
+    def list_authors(self, release_data: dict[str, Any]) -> list[str] | None:
+        """Return the release's authors from a source page beyond its search result.
+
+        For sources whose search results can leave the author out. Return None when the
+        source has nothing more to say than the result did.
+        """
+        return None
+
+    def seed_complaints(self, release_data: dict[str, Any]) -> int | None:
+        """How many comments on the release's page say nobody is seeding it.
+
+        For sources that report no seeder count of their own. None when the source has no
+        such signal or the page could not be read.
+        """
+        return None
+
     @abstractmethod
     def cancel(self, task_id: str) -> bool:
         """Cancel an in-progress download."""
@@ -490,9 +517,12 @@ _BUILTIN_SOURCE_MODULES = (
     "shelfmark.release_sources.audiobookbay",
     "shelfmark.release_sources.direct_download",
     "shelfmark.release_sources.irc",
+    "shelfmark.release_sources.jackett",
     "shelfmark.release_sources.libgen",
     "shelfmark.release_sources.newznab",
     "shelfmark.release_sources.prowlarr",
+    "shelfmark.release_sources.slskd",
+    "shelfmark.release_sources.webshare",
 )
 _builtin_source_state = {"loaded": False}
 

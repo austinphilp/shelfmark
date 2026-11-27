@@ -6,7 +6,8 @@ Its task id is that release's ``source_id``, which for Prowlarr is
 The requester never browsed those releases, so for them a request-linked
 download is addressed by an opaque id instead. Request rows keep only the
 release fields the activity cards display, and a download path shrinks to the
-file name, which the browser download reveals anyway.
+file name, which the browser download reveals anyway. A status message that quotes
+a client error loses the links in it, which can carry an indexer key or a tracker passkey.
 
 Downloads a user queued directly keep their real id: the user picked that
 release from search results that already showed its ``source_id``, and the
@@ -21,12 +22,14 @@ import os
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any
 
+from shelfmark.core.redaction import strip_links
 from shelfmark.core.request_helpers import normalize_positive_int
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
 PUBLIC_DOWNLOAD_ID_PREFIX = "dl_"
+
 
 # Release fields a non-admin's activity cards display. Everything else (source_id,
 # indexer, info and download URLs, torrent attributes) stays server-side.
@@ -108,9 +111,21 @@ def redact_request_row(row: dict[str, Any]) -> dict[str, Any]:
     return {**row, "release_data": redact_release_data(row["release_data"])}
 
 
+def redact_status_message(message: str) -> str:
+    """Replace every link in a status message, keeping the rest of the text.
+
+    A client error is stored as the download's status message and quotes the request, so it
+    can carry an indexer key or a tracker passkey that a non-admin has no use for.
+    """
+    return strip_links(message)
+
+
 def redact_download_payload(payload: dict[str, Any], task_id: str | None = None) -> dict[str, Any]:
     """Return a copy of a download payload that is safe to show its non-admin owner."""
     redacted = dict(payload)
+    status_message = payload.get("status_message")
+    if isinstance(status_message, str):
+        redacted["status_message"] = redact_status_message(status_message)
     raw_id = task_id if task_id is not None else payload.get("id")
     if isinstance(raw_id, str) and raw_id:
         viewer_id = viewer_download_id(raw_id, payload.get("request_id"))

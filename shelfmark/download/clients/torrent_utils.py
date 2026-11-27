@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import ipaddress
 import re
+import socket
 import time
 from binascii import Error as BinasciiError
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from threading import Lock
-from urllib.parse import ParseResult, parse_qs, urljoin, urlparse, urlunparse
+from urllib.parse import ParseResult, parse_qs, urljoin, urlparse
 
 import requests
 
 from shelfmark.core.config import config
 from shelfmark.core.logger import setup_logger
+from shelfmark.core.redaction import redact_urls_in_text, safe_url
 from shelfmark.core.utils import normalize_http_url
 from shelfmark.download.network import get_ssl_verify
 from shelfmark.download.postprocess.packs import PackFile
@@ -38,7 +41,8 @@ _TORRENT_FETCH_ERRORS = (
     ValueError,
 )
 _TORRENT_PARSE_ERRORS = (IndexError, KeyError, TypeError, ValueError)
-_TRUSTED_TORRENT_FETCH_URL_CONFIG_KEYS = ("PROWLARR_URL", "NEWZNAB_URL")
+_PROWLARR_KEY_URL_CONFIG_KEYS = ("PROWLARR_URL", "NEWZNAB_URL")
+_TRUSTED_TORRENT_FETCH_URL_CONFIG_KEYS = (*_PROWLARR_KEY_URL_CONFIG_KEYS, "JACKETT_URL")
 
 # Successful torrent fetches are reused for a short window so one add attempt
 # hits the download link only once. Tracker download links (e.g. private
@@ -50,28 +54,6 @@ _torrent_fetch_cache_lock = Lock()
 _torrent_fetch_cache: dict[str, tuple[float, TorrentInfo]] = {}
 
 type BencodeValue = dict[str | bytes, BencodeValue] | list[BencodeValue] | int | bytes | str
-
-
-def _safe_url(url: str, *, limit: int = 120) -> str:
-    """Return a log-safe URL: scheme/host/path kept, query and fragment dropped.
-
-    Torrent download URLs commonly carry credentials in their query string
-    (Prowlarr's ``apikey=...`` proxy links among them), so raw URLs must never
-    reach logs or exception messages.
-    """
-    parsed = urlparse(url)
-    if not parsed.scheme or not parsed.netloc:
-        return f"<unparsed url: {type(url).__name__}>"
-    safe = urlunparse(parsed._replace(query="", fragment=""))
-    return safe[:limit]
-
-
-_URL_IN_TEXT_PATTERN = re.compile(r"https?://\S+")
-
-
-def _redact_urls_in_text(text: str) -> str:
-    """Scrub credential-bearing URLs out of free-form text such as exception messages."""
-    return _URL_IN_TEXT_PATTERN.sub(lambda match: _safe_url(match.group(0)), text)
 
 
 @dataclass
@@ -156,7 +138,7 @@ def resolve_debrid_upload(url: str, *, expected_hash: str | None = None) -> Debr
         return DebridMagnet(magnet_url=f"magnet:?xt=urn:btih:{info.info_hash}")
 
     reason = info.fetch_error or "no magnet link, info hash, or torrent file was available"
-    msg = f"Could not resolve a torrent to send from {_safe_url(url)} ({reason})"
+    msg = f"Could not resolve a torrent to send from {safe_url(url)} ({reason})"
     raise ValueError(msg)
 
 
@@ -208,7 +190,7 @@ def _get_cached_torrent_fetch(url: str) -> TorrentInfo | None:
         if time.monotonic() - fetched_at > _TORRENT_FETCH_CACHE_TTL_SECONDS:
             del _torrent_fetch_cache[url]
             return None
-    logger.debug("Reusing recently fetched torrent data for: %s...", _safe_url(url))
+    logger.debug("Reusing recently fetched torrent data for: %s...", safe_url(url))
     return info
 
 
@@ -254,7 +236,7 @@ def _fetch_torrent_info(url: str) -> TorrentInfo:
         return urljoin(current, location)
 
     try:
-        logger.debug("Fetching torrent file from: %s...", _safe_url(url))
+        logger.debug("Fetching torrent file from: %s...", safe_url(url))
 
         # Redirects are followed manually: some indexers redirect download URLs
         # to magnet links, and each hop must decide anew whether it may see the
@@ -262,8 +244,13 @@ def _fetch_torrent_info(url: str) -> TorrentInfo:
         current_url = url
         redirects_remaining = _TORRENT_FETCH_MAX_REDIRECTS
         while True:
+            trusted = _is_trusted_torrent_fetch_url(current_url)
+            _check_torrent_fetch_hop(current_url, trusted=trusted)
             request_headers = dict(headers)
-            if not _is_trusted_torrent_fetch_url(current_url):
+            # Jackett links carry their own key; Prowlarr's must never reach Jackett.
+            if not trusted or not _is_trusted_torrent_fetch_url(
+                current_url, _PROWLARR_KEY_URL_CONFIG_KEYS
+            ):
                 request_headers.pop("X-Api-Key", None)
 
             resp = requests.get(
@@ -287,7 +274,7 @@ def _fetch_torrent_info(url: str) -> TorrentInfo:
                     magnet_url=redirect_url,
                 )
             if redirects_remaining <= 0:
-                logger.warning("Too many redirects fetching torrent file: %s...", _safe_url(url))
+                logger.warning("Too many redirects fetching torrent file: %s...", safe_url(url))
                 return TorrentInfo(
                     info_hash=None,
                     torrent_data=None,
@@ -295,7 +282,7 @@ def _fetch_torrent_info(url: str) -> TorrentInfo:
                     fetch_error="too many redirects",
                 )
             redirects_remaining -= 1
-            logger.debug("Following redirect to: %s...", _safe_url(redirect_url))
+            logger.debug("Following redirect to: %s...", safe_url(redirect_url))
             current_url = redirect_url
 
         resp.raise_for_status()
@@ -323,18 +310,48 @@ def _fetch_torrent_info(url: str) -> TorrentInfo:
     except _TORRENT_FETCH_ERRORS as e:
         # Exception messages can repeat the source or redirect URL, including its
         # credentials; scrub them before logging or storing the reason.
-        message = _redact_urls_in_text(str(e))
+        message = redact_urls_in_text(str(e))
         logger.warning("Could not fetch torrent file: %s: %s", type(e).__name__, message)
         return TorrentInfo(info_hash=None, torrent_data=None, is_magnet=False, fetch_error=message)
 
 
-def _is_trusted_torrent_fetch_url(url: str) -> bool:
+def _resolve_host_addresses(host: str) -> list[str]:
+    """Resolve a host with the system resolver; raises OSError when it does not resolve."""
+    return [str(info[4][0]) for info in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)]
+
+
+def _is_public_address(address: str) -> bool:
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global
+
+
+def _check_torrent_fetch_hop(url: str, *, trusted: bool) -> None:
+    """Refuse a fetch hop that is not http(s) or that resolves to a non-public address.
+
+    The configured Prowlarr/Newznab origin is exempt because it commonly lives
+    on the LAN and its own download links point back at it.
+    """
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("torrent fetch refused: URL is not http or https")
+    if trusted:
+        return
+    addresses = _resolve_host_addresses(parsed.hostname)
+    if not addresses or not all(_is_public_address(address) for address in addresses):
+        raise ValueError("torrent fetch refused: address is not public")
+
+
+def _is_trusted_torrent_fetch_url(
+    url: str, config_keys: tuple[str, ...] = _TRUSTED_TORRENT_FETCH_URL_CONFIG_KEYS
+) -> bool:
     parsed = urlparse(url)
     origin = _url_origin(parsed)
     if origin is None:
         return False
 
-    for key in _TRUSTED_TORRENT_FETCH_URL_CONFIG_KEYS:
+    for key in config_keys:
         configured_url = str(config.get(key, "") or "").strip()
         if not configured_url:
             continue

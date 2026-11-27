@@ -38,18 +38,25 @@ def search_source_releases(
     content_type: str = "ebook",
     source_filters: SearchFilters | None = None,
     user_id: int | None = None,
+    include_error_detail: bool = True,
 ) -> tuple[ReleaseSource | None, list[Release], str | None]:
     """Search a single release source, returning any error instead of raising.
 
     Returns ``(source, releases, error_message)``. On failure ``source`` is ``None``
     and ``error_message`` describes the problem. ``user_id`` lets the search plan
     pick up that user's default languages when no explicit filter is given.
+    ``include_error_detail=False`` keeps the text of an unexpected error out of the returned
+    message, for callers that hand it to a non-admin. It is still logged in full. The message
+    of a ``SourceUnavailableError`` is written for the user and is always kept.
     """
     from shelfmark.release_sources import SourceUnavailableError, get_source
 
     try:
         source = get_source(source_name)
+    except ValueError:
+        return None, [], f"Unknown source: {source_name}"
 
+    try:
         plan = build_release_search_plan(
             search_book,
             languages=languages,
@@ -86,11 +93,11 @@ def search_source_releases(
         releases = source.search(
             search_book, plan, expand_search=expand_search, content_type=content_type
         )
-    except ValueError:
-        return None, [], f"Unknown source: {source_name}"
     except (SourceUnavailableError, *_OPERATIONAL_ERRORS) as exc:
         logger.warning("Release search failed for source %s: %s", source_name, exc)
-        return None, [], f"{source_name}: {exc!s}"
+        if include_error_detail or isinstance(exc, SourceUnavailableError):
+            return None, [], f"{source_name}: {exc!s}"
+        return None, [], f"{source_name}: search failed"
     else:
         return source, releases, None
 
@@ -122,15 +129,18 @@ def search_releases_across_sources(
     warmup.note_user_search()
 
     with search_deadline.search_deadline():
-        for source_name in source_names:
+        for index, source_name in enumerate(source_names):
             if search_deadline.expired():
                 logger.warning("Release search budget spent; %s not searched", source_name)
                 errors.append(f"{source_name}: {search_deadline.deadline_message()}")
                 continue
 
-            source, source_releases, error = search_source_releases(
-                source_name, search_book, **search_kwargs
-            )
+            # Each source gets its own slice so a stuck one cannot spend the time the
+            # sources after it need.
+            with search_deadline.unit_deadline(waiting=len(source_names) - index - 1):
+                source, source_releases, error = search_source_releases(
+                    source_name, search_book, **search_kwargs
+                )
             if source is not None:
                 source_instances[source_name] = source
                 releases.extend(source_releases)
