@@ -384,7 +384,7 @@ class TestActivityRoutes:
             main_module.backend.book_queue.update_status(task_id, QueueStatus.COMPLETE)
             with (
                 patch.object(main_module, "get_auth_mode", return_value="builtin"),
-                patch.object(main_module, "send_file", side_effect=failure),
+                patch("shelfmark.core.queue_routes.send_file", side_effect=failure),
             ):
                 response = client.get(f"/api/localdownload?id={task_id}")
         finally:
@@ -1661,7 +1661,7 @@ class TestActivityRoutes:
             viewer_scope=f"user:{user['id']}",
         )
 
-        main_module._record_download_queued(
+        main_module.backend.book_queue._queue_hook(
             "task-reused-1",
             SimpleNamespace(
                 user_id=user["id"],
