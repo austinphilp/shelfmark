@@ -73,20 +73,6 @@ const OPTIONS_LAYOUT_CLASSES: Record<
   },
 };
 
-const SEARCH_BAR_CONTAINER_CLASS = 'flex min-w-0 flex-col';
-
-export const SearchBarLayout = ({
-  className,
-  children,
-}: {
-  className?: string;
-  children: ReactNode;
-}) => (
-  <div className={[SEARCH_BAR_CONTAINER_CLASS, className].filter(Boolean).join(' ')}>
-    {children}
-  </div>
-);
-
 const BookIcon = () => (
   <svg
     className="h-5 w-5 shrink-0"
@@ -427,9 +413,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(
       Boolean(autocompleteEndpoint) &&
       isAutocompleteOpen &&
       textInputValue.trim().length >= autocompleteMinQueryLength;
-    // Header places this component in a horizontal flex row. Keep the optional controls panel
-    // inside the same flex item so it always opens below the search field.
-    const wrapperClasses = ['relative flex w-full items-center rounded-full border']
+    const wrapperClasses = ['relative flex items-center rounded-full border', className]
       .filter(Boolean)
       .join(' ')
       .trim();
@@ -749,7 +733,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(
       ) : null;
 
     return (
-      <SearchBarLayout className={className}>
+      <>
         {autocompleteSession}
         {dynamicOptionsSession}
         <div
@@ -995,7 +979,7 @@ export const SearchBar = forwardRef<SearchBarHandle, SearchBarProps>(
         </div>
 
         {showQueryTargetSelector && !isPopover && isOptionsOpen && optionsPanel}
-      </SearchBarLayout>
+      </>
     );
   },
 );

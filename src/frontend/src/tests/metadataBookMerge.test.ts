@@ -48,7 +48,7 @@ describe('mergeDuplicateMetadataBooks', () => {
       },
       downloads: 42,
       username: 'reader',
-      series_id: 'series-2',
+      series_id: 'series-1',
       series_name: 'Ciaphas Cain',
     });
 
@@ -154,6 +154,26 @@ describe('mergeDuplicateMetadataBooks', () => {
     expect(merged?.info).toEqual({ ISBN: 'first', Edition: 'Paperback' });
     expect(merged?.titles_by_language).toEqual({ en: 'First title', de: 'Der Titel' });
     expect(merged?.library).toEqual({ ebook: 'owned', audiobook: 'collection' });
+  });
+
+  // Series id, name, position and count describe one series, so a duplicate from a
+  // different series must not fill in the first record's missing fields.
+  it('does not mix series fields from two different series', () => {
+    const primary = book({ series_id: 'series-a', series_name: 'A' });
+    const duplicate = book({
+      id: 'hardcover:2',
+      provider_id: '2',
+      series_id: 'series-b',
+      series_name: 'B',
+      series_position: 3,
+      series_count: 5,
+    });
+
+    const [merged] = mergeDuplicateMetadataBooks([], [primary, duplicate]);
+
+    expect(merged).toMatchObject({ series_id: 'series-a', series_name: 'A' });
+    expect(merged?.series_position).toBeUndefined();
+    expect(merged?.series_count).toBeUndefined();
   });
 
   it('merges duplicates arriving on later pages into the earlier canonical record', () => {

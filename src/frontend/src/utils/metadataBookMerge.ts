@@ -1,4 +1,5 @@
 import type { Book, DisplayField, LibraryHolding, LibraryOwnership } from '../types';
+import { mergeSeriesFields } from './bookTransformers';
 
 function normalizeIdentityText(value: string): string {
   return value
@@ -178,10 +179,8 @@ function mergeBook(primary: Book, secondary: Book): Book {
     isbn_10: preferPresent(primary.isbn_10, secondary.isbn_10),
     isbn_13: preferPresent(primary.isbn_13, secondary.isbn_13),
     source_url: preferPresent(primary.source_url, secondary.source_url),
-    series_id: preferPresent(primary.series_id, secondary.series_id),
-    series_name: preferPresent(primary.series_name, secondary.series_name),
-    series_position: preferPresent(primary.series_position, secondary.series_position),
-    series_count: preferPresent(primary.series_count, secondary.series_count),
+    // Series fields move together so two different series are never mixed.
+    ...mergeSeriesFields(primary, secondary),
     subtitle: preferPresent(primary.subtitle, secondary.subtitle),
     search_title: preferPresent(primary.search_title, secondary.search_title),
     search_author: preferPresent(primary.search_author, secondary.search_author),
