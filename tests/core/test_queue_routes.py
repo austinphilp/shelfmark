@@ -16,8 +16,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from shelfmark.core import queue_routes
+from shelfmark.core.delivered_files import file_identity
 from shelfmark.core.models import DownloadTask
 from shelfmark.core.viewer_redaction import viewer_download_id
+from tests.core.sessions import forge_session, sign_in, skip_session_check
 
 
 @pytest.fixture(scope="module")
@@ -35,12 +38,8 @@ def client(main_module):
     return main_module.app.test_client()
 
 
-def _login(client, *, user_id="alice", db_user_id: int | None = 7, is_admin=False) -> None:
-    with client.session_transaction() as sess:
-        sess["user_id"] = user_id
-        sess["is_admin"] = is_admin
-        if db_user_id is not None:
-            sess["db_user_id"] = db_user_id
+def _login(client, *, user_id="alice", db_user_id: int | None = None, is_admin=False) -> None:
+    sign_in(client, user_id=user_id, db_user_id=db_user_id, is_admin=is_admin)
 
 
 def _create_user(main_module, *, prefix: str) -> dict:
@@ -57,6 +56,12 @@ def _task(task_id="task-1", *, user=None, request_id=None) -> DownloadTask:
         username=user["username"] if user else None,
         request_id=request_id,
     )
+
+
+def _delivered(task: DownloadTask, *paths) -> DownloadTask:
+    """Record the files as delivered, the way the queue does when a download finishes."""
+    task.download_identities = {str(path): file_identity(path) for path in paths}
+    return task
 
 
 def _builtin(main_module):
@@ -94,7 +99,7 @@ class TestLocalDownload:
         book = tmp_path / "book.epub"
         book.write_bytes(b"epub-bytes")
         _login(client, is_admin=True)
-        task = _task()
+        task = _delivered(_task(), book)
         with _builtin(main_module):
             with patch.object(
                 main_module.backend, "get_book_paths", return_value=([str(book)], task)
@@ -104,6 +109,22 @@ class TestLocalDownload:
         assert resp.status_code == 200
         assert resp.data == b"epub-bytes"
         assert resp.headers["Content-Disposition"].startswith("attachment")
+        assert resp.headers["Content-Length"] == str(len(b"epub-bytes"))
+
+    def test_a_range_request_gets_part_of_the_file(self, main_module, client, tmp_path):
+        book = tmp_path / "book.epub"
+        book.write_bytes(b"0123456789")
+        _login(client, is_admin=True)
+        task = _delivered(_task(), book)
+        with _builtin(main_module):
+            with patch.object(
+                main_module.backend, "get_book_paths", return_value=([str(book)], task)
+            ):
+                resp = client.get("/api/localdownload?id=task-1", headers={"Range": "bytes=2-5"})
+
+        assert resp.status_code == 206
+        assert resp.data == b"2345"
+        assert resp.headers["Content-Range"] == "bytes 2-5/10"
 
     def test_owner_gets_the_file(self, main_module, client, tmp_path):
         book = tmp_path / "book.epub"
@@ -114,7 +135,7 @@ class TestLocalDownload:
             with patch.object(
                 main_module.backend,
                 "get_book_paths",
-                return_value=([str(book)], _task(user=user)),
+                return_value=([str(book)], _delivered(_task(user=user), book)),
             ):
                 resp = client.get("/api/localdownload?id=task-1")
 
@@ -148,7 +169,7 @@ class TestLocalDownload:
             with patch.object(
                 main_module.backend,
                 "get_book_paths",
-                return_value=([str(first), str(second)], _task()),
+                return_value=([str(first), str(second)], _delivered(_task(), first, second)),
             ):
                 resp = client.get("/api/localdownload?id=task-1")
 
@@ -166,19 +187,87 @@ class TestLocalDownload:
         user = _create_user(main_module, prefix="reader")
         _login(client, user_id=user["username"], db_user_id=user["id"])
         history = MagicMock()
-        history.get_by_task_id.return_value = {"user_id": user["id"], "download_path": str(book)}
+        history.get_by_task_id.return_value = {
+            "user_id": user["id"],
+            "download_path": str(book),
+            "download_identity": file_identity(book),
+        }
         with _builtin(main_module):
             with patch.object(main_module.backend, "get_book_paths", return_value=([], None)):
                 with patch.object(main_module, "download_history_service", history):
-                    with patch.object(
-                        main_module.DownloadHistoryService,
-                        "_resolve_existing_download_path",
-                        return_value=str(book),
-                    ):
-                        resp = client.get("/api/localdownload?id=task-1")
+                    resp = client.get("/api/localdownload?id=task-1")
 
         assert resp.status_code == 200
         assert resp.data == b"from-history"
+
+    def test_a_history_entry_with_no_recorded_file_is_a_404(self, main_module, client, tmp_path):
+        # Rows written before identities were recorded have none, and are not sent.
+        book = tmp_path / "old.epub"
+        book.write_bytes(b"from-history")
+        _login(client, is_admin=True)
+        history = MagicMock()
+        history.get_by_task_id.return_value = {"user_id": 7, "download_path": str(book)}
+        with _builtin(main_module):
+            with patch.object(main_module.backend, "get_book_paths", return_value=([], None)):
+                with patch.object(main_module, "download_history_service", history):
+                    resp = client.get("/api/localdownload?id=task-1")
+
+        assert resp.status_code == 404
+
+    def test_a_history_path_that_now_holds_another_file_is_a_404(
+        self, main_module, client, tmp_path
+    ):
+        book = tmp_path / "old.epub"
+        book.write_bytes(b"what was delivered")
+        delivered = file_identity(book)
+        replacement = tmp_path / "other.epub"
+        replacement.write_bytes(b"something else entirely")
+        replacement.replace(book)
+        _login(client, is_admin=True)
+        history = MagicMock()
+        history.get_by_task_id.return_value = {
+            "user_id": 7,
+            "download_path": str(book),
+            "download_identity": delivered,
+        }
+        with _builtin(main_module):
+            with patch.object(main_module.backend, "get_book_paths", return_value=([], None)):
+                with patch.object(main_module, "download_history_service", history):
+                    resp = client.get("/api/localdownload?id=task-1")
+
+        assert resp.status_code == 404
+
+    def test_a_live_file_replaced_after_delivery_is_a_404(self, main_module, client, tmp_path):
+        book = tmp_path / "book.epub"
+        book.write_bytes(b"delivered")
+        task = _delivered(_task(), book)
+        book.write_bytes(b"rewritten after the download finished")
+        _login(client, is_admin=True)
+        with _builtin(main_module):
+            with patch.object(
+                main_module.backend, "get_book_paths", return_value=([str(book)], task)
+            ):
+                resp = client.get("/api/localdownload?id=task-1")
+
+        assert resp.status_code == 404
+        assert resp.get_json() == {"error": "File not found"}
+
+    def test_a_zip_is_refused_when_any_part_was_not_delivered(self, main_module, client, tmp_path):
+        first = tmp_path / "01.mp3"
+        second = tmp_path / "02.mp3"
+        first.write_bytes(b"one")
+        second.write_bytes(b"two")
+        task = _delivered(_task(), first)
+        _login(client, is_admin=True)
+        with _builtin(main_module):
+            with patch.object(
+                main_module.backend,
+                "get_book_paths",
+                return_value=([str(first), str(second)], task),
+            ):
+                resp = client.get("/api/localdownload?id=task-1")
+
+        assert resp.status_code == 404
 
     def test_a_history_entry_of_someone_else_is_a_404(self, main_module, client, tmp_path):
         book = tmp_path / "old.epub"
@@ -247,8 +336,8 @@ class TestCancel:
         assert resp.status_code == 404
 
     def test_a_user_without_a_database_identity_is_a_403(self, main_module, client):
-        _login(client, user_id="ghost", db_user_id=None)
-        with _builtin(main_module):
+        forge_session(client, user_id="ghost", is_admin=False)
+        with _builtin(main_module), skip_session_check():
             with patch.object(main_module.backend.book_queue, "get_task", return_value=_task()):
                 resp = client.delete("/api/download/task-1/cancel")
 
@@ -258,7 +347,7 @@ class TestCancel:
             "code": "user_identity_unavailable",
         }
 
-    def test_a_failure_in_the_backend_is_a_500_with_its_message(self, main_module, client):
+    def test_a_failure_in_the_backend_is_a_500_with_a_fixed_message(self, main_module, client):
         _login(client, is_admin=True)
         with _builtin(main_module):
             with patch.object(
@@ -267,7 +356,7 @@ class TestCancel:
                 resp = client.delete("/api/download/task-1/cancel")
 
         assert resp.status_code == 500
-        assert resp.get_json() == {"error": "queue broke"}
+        assert resp.get_json() == {"error": "Could not cancel the download"}
 
     def test_the_opaque_id_a_viewer_sees_cancels_the_real_task(self, main_module, client):
         user = _create_user(main_module, prefix="reader")
@@ -312,8 +401,8 @@ class TestPriority:
         assert resp.get_json() == {"error": "Invalid priority value"}
 
     def test_a_user_without_a_database_identity_is_a_403(self, main_module, client):
-        _login(client, user_id="ghost", db_user_id=None)
-        with _builtin(main_module):
+        forge_session(client, user_id="ghost", is_admin=False)
+        with _builtin(main_module), skip_session_check():
             resp = client.put("/api/queue/task-1/priority", json={"priority": 1})
 
         assert resp.status_code == 403
@@ -432,15 +521,15 @@ class TestQueueViews:
         assert resp.get_json() == {"active_downloads": ["a", "b"]}
 
     def test_both_views_refuse_a_user_without_a_database_identity(self, main_module, client):
-        _login(client, user_id="ghost", db_user_id=None)
-        with _builtin(main_module):
+        forge_session(client, user_id="ghost", is_admin=False)
+        with _builtin(main_module), skip_session_check():
             order = client.get("/api/queue/order")
             active = client.get("/api/downloads/active")
 
         assert order.status_code == active.status_code == 403
         assert order.get_json()["code"] == active.get_json()["code"] == "user_identity_unavailable"
 
-    def test_a_failure_is_a_500_with_its_message(self, main_module, client):
+    def test_a_failure_is_a_500_with_a_fixed_message(self, main_module, client):
         _login(client, is_admin=True)
         with _builtin(main_module):
             with patch.object(
@@ -449,13 +538,13 @@ class TestQueueViews:
                 resp = client.get("/api/queue/order")
 
         assert resp.status_code == 500
-        assert resp.get_json() == {"error": "order broke"}
+        assert resp.get_json() == {"error": "Could not read the queue order"}
 
 
 class TestStatus:
     def test_a_user_without_a_database_identity_gets_an_empty_object(self, main_module, client):
-        _login(client, user_id="ghost", db_user_id=None)
-        with _builtin(main_module):
+        forge_session(client, user_id="ghost", is_admin=False)
+        with _builtin(main_module), skip_session_check():
             resp = client.get("/api/status")
 
         assert resp.status_code == 200
@@ -493,3 +582,34 @@ class TestStatus:
             "delivery_state": "complete",
             "title": "Dune",
         }
+
+
+class TestLocalDownloadClosesFiles:
+    def test_a_head_request_for_a_zip_closes_the_opened_files(self, main_module, client, tmp_path):
+        first = tmp_path / "01.mp3"
+        second = tmp_path / "02.mp3"
+        first.write_bytes(b"one")
+        second.write_bytes(b"two")
+        task = _delivered(_task(), first, second)
+        opened = []
+        real_open = queue_routes.open_delivered_file
+
+        def recording_open(path, identity):
+            handle = real_open(path, identity)
+            opened.append(handle)
+            return handle
+
+        _login(client, is_admin=True)
+        with _builtin(main_module):
+            with patch.object(
+                main_module.backend,
+                "get_book_paths",
+                return_value=([str(first), str(second)], task),
+            ):
+                with patch.object(queue_routes, "open_delivered_file", recording_open):
+                    resp = client.head("/api/localdownload?id=task-1")
+                    resp.close()
+
+        assert resp.status_code == 200
+        assert len(opened) == 2
+        assert all(handle.closed for handle in opened)

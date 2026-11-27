@@ -78,6 +78,7 @@ from shelfmark.core.request_helpers import (
 from shelfmark.core.requests_service import (
     sync_delivery_states_from_queue_status,
 )
+from shelfmark.core.session_auth import revalidate_session
 from shelfmark.core.settings_routes import register_settings_routes
 from shelfmark.core.socket_handlers import register_socket_handlers
 from shelfmark.core.socketio_origins import build_cors_allowed_origins
@@ -204,7 +205,7 @@ try:
     )
 
     register_oidc_routes(app, user_db)
-    register_admin_routes(app, user_db)
+    register_admin_routes(app, user_db, ws_manager=ws_manager)
     register_self_user_routes(
         app,
         user_db,
@@ -266,6 +267,15 @@ if user_db is not None and download_history_service is not None:
     except _IMPORT_OPERATIONAL_ERRORS as exc:
         logger.warning("Could not reconcile interrupted downloads at startup: %s", exc)
 
+# Proxy settings into the environment for the libraries that read them from there, before
+# anything starts making requests.
+try:
+    from shelfmark.download.network import apply_proxy_environment
+
+    apply_proxy_environment()
+except _IMPORT_OPERATIONAL_ERRORS as exc:
+    logger.warning("Could not apply the proxy settings to the environment: %s", exc)
+
 # Start download coordinator
 backend.start()
 
@@ -277,6 +287,16 @@ if user_db is not None:
         hardcover_scheduler.start(user_db, backend.queue_release, _user_db_path)
     except (ImportError, RuntimeError, OSError) as exc:
         logger.warning("Failed to start Hardcover scheduler: %s", exc)
+
+# Dead-torrent and Soulseek-leftover sweeps run on their own timer, whether or not
+# Hardcover sync is on. Each is a no-op unless its setting and client are configured.
+if user_db is not None and download_history_service is not None:
+    try:
+        from shelfmark.download import housekeeping
+
+        housekeeping.start(user_db, download_history_service)
+    except (ImportError, RuntimeError, OSError) as exc:
+        logger.warning("Failed to start download housekeeping: %s", exc)
 
 # Pre-solve the direct-download source's protection challenge in the background so the
 # first user search does not pay for a cold Chrome bypass. Never blocks startup.
@@ -628,6 +648,7 @@ register_release_routes(
     load_policy_settings=_load_policy_settings_for_routes,
     resolve_status_scope=_resolve_status_scope,
     attach_library_ownership=_attach_library_ownership,
+    emit_request_updates=_emit_request_updates,
 )
 
 
@@ -648,8 +669,16 @@ register_settings_routes(app, login_required)
 register_onboarding_routes(app, login_required)
 
 
+def _revalidate_socket_session() -> bool:
+    """Check the session of a Socket.IO event against users.db (no before_request runs there)."""
+    return revalidate_session(session, user_db=user_db, auth_mode=get_auth_mode())
+
+
 register_socket_handlers(
-    socketio, ws_manager=ws_manager, resolve_status_scope=_resolve_status_scope
+    socketio,
+    ws_manager=ws_manager,
+    resolve_status_scope=_resolve_status_scope,
+    revalidate_session=_revalidate_socket_session,
 )
 
 

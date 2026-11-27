@@ -563,6 +563,7 @@ export type DownloadReleasePayload = {
   multi_book?: boolean; // Split a multi-book pack into one book per subfolder/file
   book_plan?: PackBook[]; // The split the user approved before download
   ignored_files?: string[]; // Pack files the user chose to skip
+  request_id?: number; // Queue through this reopened request instead of a plain download
 };
 
 /** Inspect a release's file list before download (same body as downloadRelease). */
@@ -718,6 +719,25 @@ export const rejectAdminRequest = async (
   return fetchJSON<RequestRecord>(buildAdminRequestActionUrl(API.adminRequests, id, 'reject'), {
     method: 'POST',
     body: JSON.stringify(buildRejectAdminRequestBody(body)),
+  });
+};
+
+export const listRejectedAdminRequests = async (): Promise<RequestRecord[]> => {
+  return fetchJSON<RequestRecord[]>(`${API.adminRequests}?status=rejected`);
+};
+
+/** Ids of the rejected requests hidden from the admin Rejected view; empty when the field is missing. */
+export const listHiddenRejectedRequestIds = async (): Promise<number[]> => {
+  const response = await fetchJSON<{ request_ids: number[] }>(
+    `${API.adminRequests}/rejected-hidden`,
+  );
+  return Array.isArray(response.request_ids) ? response.request_ids : [];
+};
+
+export const setRejectedRequestHidden = async (id: number, hidden: boolean): Promise<void> => {
+  await fetchJSON(`${API.adminRequests}/${encodeURIComponent(String(id))}/rejected-hidden`, {
+    method: 'POST',
+    body: JSON.stringify({ hidden }),
   });
 };
 

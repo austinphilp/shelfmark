@@ -6,6 +6,8 @@ Requires a free API key from Google Cloud Console (~1000 requests/day quota).
 API Documentation: https://developers.google.com/books/docs/v1/using
 """
 
+import html
+import re
 from contextlib import suppress
 from dataclasses import replace
 from http import HTTPStatus
@@ -26,7 +28,7 @@ from shelfmark.core.settings_registry import (
     SettingsField,
     register_settings,
 )
-from shelfmark.download.network import get_ssl_verify
+from shelfmark.download.network import NetworkSession
 from shelfmark.metadata_providers import (
     BookMetadata,
     DisplayField,
@@ -42,6 +44,36 @@ from shelfmark.metadata_providers import (
 )
 
 logger = setup_logger(__name__)
+
+# A tag starts with a letter after "<" or "</", so "2 < 3 and a > b" is left alone.
+_HTML_TAG_RE = re.compile(r"</?[a-zA-Z][^<>]*>")
+# A br with attributes is still a line break; the word boundary keeps out any other tag
+# whose name only starts with "br".
+_LINE_BREAK_RE = re.compile(r"<br\b[^<>]*>", re.IGNORECASE)
+_BLOCK_END_RE = re.compile(r"</(?:p|div|li|ul|ol|h[1-6]|blockquote)\s*>", re.IGNORECASE)
+_TRAILING_SPACE_RE = re.compile(r"[ \t]+\n")
+_EXTRA_BLANK_LINES_RE = re.compile(r"\n{3,}")
+
+
+def _description_to_text(description: object) -> str | None:
+    """Turn a Google Books description, which is HTML, into plain text.
+
+    The UI renders a description as text, never as markup, so leaving the HTML in showed
+    every description with its tags, starting with a literal "<p>". Converting it here
+    keeps the paragraph and line breaks, which the details view preserves, and avoids
+    putting markup from the API into the page.
+    """
+    if not isinstance(description, str):
+        return None
+    text = _LINE_BREAK_RE.sub("\n", description)
+    text = _BLOCK_END_RE.sub("\n\n", text)
+    text = _HTML_TAG_RE.sub("", text)
+    # Entities are decoded after the tags are gone, so an escaped "&lt;b&gt;" stays text.
+    text = html.unescape(text)
+    text = _TRAILING_SPACE_RE.sub("\n", text)
+    text = _EXTRA_BLANK_LINES_RE.sub("\n\n", text).strip()
+    return text or None
+
 
 _HTTP_STATUS_FORBIDDEN = HTTPStatus.FORBIDDEN
 _HTTP_STATUS_BAD_REQUEST = HTTPStatus.BAD_REQUEST
@@ -101,7 +133,7 @@ class GoogleBooksProvider(MetadataProvider):
         """Initialize provider with optional API key (falls back to config)."""
         raw_key = api_key or app_config.get("GOOGLEBOOKS_API_KEY", "")
         self.api_key = _normalize_googlebooks_api_key(raw_key)
-        self.session = requests.Session()
+        self.session = NetworkSession()
 
     def is_available(self) -> bool:
         """Check if provider is configured with an API key."""
@@ -262,7 +294,7 @@ class GoogleBooksProvider(MetadataProvider):
         url = f"{GOOGLE_BOOKS_BASE_URL}{endpoint}"
 
         try:
-            response = self.session.get(url, params=params, timeout=15, verify=get_ssl_verify(url))
+            response = self.session.get(url, params=params, timeout=15)
             response.raise_for_status()
             return response.json()
 
@@ -341,8 +373,8 @@ class GoogleBooksProvider(MetadataProvider):
             # Genres/categories (limit to 5)
             genres = volume_info.get("categories", [])[:5]
 
-            # Description (may contain HTML - leave as-is for UI to sanitize)
-            description = volume_info.get("description")
+            # Description: the API sends HTML, the UI shows text
+            description = _description_to_text(volume_info.get("description"))
 
             # Source URL
             source_url = volume_info.get("infoLink")

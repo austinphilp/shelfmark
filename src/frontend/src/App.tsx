@@ -88,9 +88,11 @@ import { buildLoginRedirectPath, getReturnToFromSearch } from './utils/authRedir
 import { withBasePath } from './utils/basePath';
 import { emitBookTargetChange } from './utils/bookTargetEvents';
 import { bookSupportsTargets } from './utils/bookTargetLoader';
+import { mergeSeriesFields } from './utils/bookTransformers';
 import { buildSearchQuery } from './utils/buildSearchQuery';
 import { wasDownloadQueuedAfterResponseError } from './utils/downloadRecovery';
 import { getDynamicOptionGroup } from './utils/dynamicFieldOptions';
+import { retryRequestId } from './utils/failedDownloadButton';
 import { resolveDefaultLanguageCodes } from './utils/languageFilters';
 import { getConfiguredMetadataProviderForContentType } from './utils/metadataProviders';
 import { getEffectiveMetadataSort } from './utils/metadataSort';
@@ -113,6 +115,8 @@ import {
 import {
   applyDirectPolicyModeToButtonState,
   applyUniversalPolicyModeToButtonState,
+  canRequestBookFromReleaseModal,
+  shouldShowRequestsTab,
 } from './utils/requestPolicyUi';
 import { getSearchByPreference, setSearchByPreference } from './utils/searchByPreference';
 import { buildUrlSearchHash } from './utils/urlSearchHash';
@@ -268,6 +272,7 @@ const AdminSettingsWarmupMount = () => {
   return null;
 };
 
+/** Loads the full metadata record for a release search, keeping the search result's series. */
 const loadReleaseBookMetadata = async (book: Book): Promise<Book> => {
   if (!book.provider || !book.provider_id) return book;
   try {
@@ -275,10 +280,7 @@ const loadReleaseBookMetadata = async (book: Book): Promise<Book> => {
     return {
       ...book,
       description: fullBook.description || book.description,
-      series_id: fullBook.series_id || book.series_id,
-      series_name: fullBook.series_name || book.series_name,
-      series_position: fullBook.series_position ?? book.series_position,
-      series_count: fullBook.series_count ?? book.series_count,
+      ...mergeSeriesFields(book, fullBook),
     };
   } catch (error) {
     console.warn('Failed to load full book metadata, using search data:', error);
@@ -286,6 +288,7 @@ const loadReleaseBookMetadata = async (book: Book): Promise<Book> => {
   }
 };
 
+/** The application shell: search, results, the release modal, activity and settings. */
 function App() {
   const location = useLocation();
   const { toasts, showToast, removeToast } = useToast();
@@ -344,6 +347,7 @@ function App() {
     getSourceMode,
     requestsEnabled: requestsPolicyEnabled,
     allowNotes: allowRequestNotes,
+    allowBookRequestWithDownload,
     refresh: refreshRequestPolicy,
   } = useRequestPolicy({
     enabled: isAuthenticated,
@@ -477,20 +481,23 @@ function App() {
     };
   }, [activityStatus, currentStatus, dismissedDownloadTaskIds]);
 
-  const showRequestsTab = useMemo(() => {
-    if (requestRoleIsAdmin) {
-      return true;
-    }
-    if (!isAuthenticated || !requestsPolicyEnabled) {
-      return false;
-    }
-    if (!requestPolicy) {
-      return false;
-    }
-    return !(
-      requestPolicy.defaults.ebook === 'download' && requestPolicy.defaults.audiobook === 'download'
-    );
-  }, [requestRoleIsAdmin, isAuthenticated, requestsPolicyEnabled, requestPolicy]);
+  const showRequestsTab = useMemo(
+    () =>
+      shouldShowRequestsTab({
+        isAdmin: requestRoleIsAdmin,
+        isAuthenticated,
+        requestsEnabled: requestsPolicyEnabled,
+        defaults: requestPolicy?.defaults ?? null,
+        allowBookRequestWithDownload,
+      }),
+    [
+      requestRoleIsAdmin,
+      isAuthenticated,
+      requestsPolicyEnabled,
+      requestPolicy,
+      allowBookRequestWithDownload,
+    ],
+  );
 
   // Search state and handlers
   const {
@@ -1011,10 +1018,7 @@ function App() {
         setSelectedBook({
           ...metadataBook,
           description: fullBook.description || metadataBook.description,
-          series_id: fullBook.series_id || metadataBook.series_id,
-          series_name: fullBook.series_name,
-          series_position: fullBook.series_position,
-          series_count: fullBook.series_count,
+          ...mergeSeriesFields(metadataBook, fullBook),
         });
       } catch (error) {
         console.error('Failed to load book description, using search data:', error);
@@ -1228,6 +1232,12 @@ function App() {
     ],
   );
 
+  /**
+   * Queue a release from the release modal.
+   *
+   * A release that failed for a reopened request is queued through that request, so the
+   * download fulfils it. If the request has closed since, the release is downloaded plainly.
+   */
   const executeReleaseDownload = useCallback(
     async (
       book: Book,
@@ -1237,12 +1247,41 @@ function App() {
       options?: ReleaseDownloadOptions,
     ): Promise<void> => {
       const requestStartedAtSeconds = Date.now() / 1000;
+      // Retry on a release that failed for a reopened request goes through that request, so
+      // the download fulfils it (#1681). The request already names who it is for, so an
+      // explicit recipient takes precedence and the release is queued plainly for them.
+      const requestId =
+        onBehalfOfUserId === undefined
+          ? retryRequestId(currentStatus.error?.[release.source_id])
+          : undefined;
       try {
         trackRelease(book.id, release.source_id);
-        await downloadRelease(
-          buildReleaseDownloadPayload(book, release, releaseContentType, options),
-          onBehalfOfUserId,
-        );
+        try {
+          await downloadRelease(
+            buildReleaseDownloadPayload(book, release, releaseContentType, {
+              ...options,
+              requestId,
+            }),
+            onBehalfOfUserId,
+          );
+        } catch (requestError) {
+          // The request was closed or changed since the release failed: download it plainly.
+          // A race is possible if two clients retry the same request at the same moment. The
+          // plain copy can reach the queue before the request-linked one, which then rolls the
+          // request back to pending while the unlinked download runs. That needs near
+          // simultaneous retries, so it is unlikely and accepted here.
+          if (
+            requestId === undefined ||
+            !isApiResponseError(requestError) ||
+            requestError.code !== 'stale_transition'
+          ) {
+            throw requestError;
+          }
+          await downloadRelease(
+            buildReleaseDownloadPayload(book, release, releaseContentType, options),
+            onBehalfOfUserId,
+          );
+        }
         await fetchStatus();
         removeBookFromActiveList(book);
       } catch (error) {
@@ -1322,6 +1361,7 @@ function App() {
       }
     },
     [
+      currentStatus.error,
       fetchStatus,
       openRequestConfirmation,
       refreshRequestPolicy,
@@ -2632,7 +2672,7 @@ function App() {
         <Header
           calibreWebUrl={config?.calibre_web_url || ''}
           audiobookLibraryUrl={config?.audiobook_library_url || ''}
-          debug={config?.debug || false}
+          debug={(config?.debug || false) && authIsAdmin}
           logoUrl={logoUrl}
           showSearch={!isInitialState}
           searchInput={activeQueryValue}
@@ -2845,7 +2885,15 @@ function App() {
               onDownload={isBrowseFulfilMode ? handleBrowseFulfilDownload : handleReleaseDownload}
               onRequestRelease={isBrowseFulfilMode ? undefined : handleReleaseRequest}
               onRequestBook={
-                isBrowseFulfilMode || !requestRoleIsAdmin ? undefined : handleReleaseBookRequest
+                canRequestBookFromReleaseModal({
+                  isBrowseFulfilMode,
+                  isAdmin: requestRoleIsAdmin,
+                  requestsEnabled: requestsPolicyEnabled,
+                  allowBookRequestWithDownload,
+                  bookRequestMode: getSourceMode('*', activeReleaseContentType),
+                })
+                  ? handleReleaseBookRequest
+                  : undefined
               }
               getPolicyModeForSource={
                 isBrowseFulfilMode ? () => 'download' : (source, ct) => getSourceMode(source, ct)
@@ -2950,7 +2998,7 @@ function App() {
         pendingRequestCount={pendingRequestCount}
         showRequestsTab={showRequestsTab}
         isRequestsLoading={isActivitySnapshotLoading}
-        onRequestCancel={showRequestsTab ? handleRequestCancel : undefined}
+        onRequestCancel={handleRequestCancel}
         onRequestApprove={requestRoleIsAdmin ? handleRequestApprove : undefined}
         onRequestReject={requestRoleIsAdmin ? handleRequestReject : undefined}
         onRequestReopen={requestRoleIsAdmin ? handleRequestReopen : undefined}

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from flask import jsonify, request, session
 
+from shelfmark.core.api_errors import error_response
 from shelfmark.core.config import config as app_config
 from shelfmark.core.logger import setup_logger
 from shelfmark.core.request_helpers import get_session_db_user_id
@@ -62,14 +63,17 @@ def _handle_target_errors(
     def decorator(
         fn: Callable[..., Response | tuple[Response, int]],
     ) -> Callable[..., Response | tuple[Response, int]]:
+        """Wrap one route."""
+
         @wraps(fn)
         def wrapper(*args: object, **kwargs: object) -> Response | tuple[Response, int]:
+            """Map errors to responses: bad input 400, provider failure 502, anything else 500."""
             try:
                 return fn(*args, **kwargs)
             except (NotImplementedError, ValueError) as e:
-                return jsonify({"error": str(e)}), 400
+                return error_response(str(e), 400)
             except RuntimeError as e:
-                return jsonify({"error": str(e)}), 502
+                return error_response(str(e), 502)
             except (OSError, TypeError, sqlite3.Error) as e:
                 logger.error_trace(f"{fallback_message}: {e}")
                 return jsonify({"error": fallback_message}), 500
@@ -171,7 +175,7 @@ def register_metadata_routes(
             )
         except _IMPORT_OPERATIONAL_ERRORS as e:
             logger.error_trace(f"Metadata providers error: {e}")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Could not load the metadata providers"}), 500
 
     @app.route("/api/metadata/config", methods=["GET"])
     @login_required
@@ -239,7 +243,7 @@ def register_metadata_routes(
             )
         except _IMPORT_OPERATIONAL_ERRORS as e:
             logger.error_trace(f"Metadata config error: {e}")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Could not load the metadata configuration"}), 500
 
     @app.route("/api/metadata/search", methods=["GET"])
     @login_required
@@ -393,7 +397,7 @@ def register_metadata_routes(
             return jsonify(response_data)
         except _IMPORT_OPERATIONAL_ERRORS as e:
             logger.error_trace(f"Metadata search error: {e}")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Metadata search failed"}), 500
 
     @app.route("/api/metadata/field-options", methods=["GET"])
     @login_required
@@ -475,12 +479,12 @@ def register_metadata_routes(
 
             return jsonify(book_dict)
         except ValueError as e:
-            return jsonify({"error": str(e)}), 400
+            return error_response(str(e), 400)
         except RuntimeError as e:
-            return jsonify({"error": str(e)}), 503
+            return error_response(str(e), 503)
         except (OSError, TypeError, sqlite3.Error) as e:
             logger.error_trace(f"Metadata book error: {e}")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Could not load the book"}), 500
 
     @app.route("/api/metadata/book/<provider>/<book_id>/targets", methods=["GET"])
     @login_required

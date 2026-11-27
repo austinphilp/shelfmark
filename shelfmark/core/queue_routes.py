@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import binascii
+import os
 import sqlite3
 import unicodedata
 from pathlib import Path
@@ -11,7 +12,7 @@ from urllib.parse import quote
 
 from flask import Response, jsonify, request, send_file, session
 
-from shelfmark.core.download_history_service import DownloadHistoryService
+from shelfmark.core.delivered_files import open_delivered_file
 from shelfmark.core.logger import setup_logger
 from shelfmark.core.models import build_filename
 from shelfmark.core.request_helpers import normalize_optional_text, normalize_positive_int
@@ -27,9 +28,11 @@ from shelfmark.download.zip_stream import stream_zip
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from typing import BinaryIO
 
     from flask import Flask
 
+    from shelfmark.core.download_history_service import DownloadHistoryService
     from shelfmark.core.models import DownloadTask
     from shelfmark.core.user_db import UserDB
 
@@ -42,6 +45,7 @@ _IMPORT_OPERATIONAL_ERRORS = (ImportError, *_OPERATIONAL_ERRORS)
 def _task_owned_by_actor(
     task: Any, *, actor_user_id: int | None, actor_username: str | None
 ) -> bool:
+    """Whether a queue task belongs to the actor: by user id when both have one, else by username."""
     raw_task_user_id = getattr(task, "user_id", None)
     try:
         task_user_id = int(raw_task_user_id) if raw_task_user_id is not None else None
@@ -64,6 +68,7 @@ def _download_row_owned_by_actor(
     actor_user_id: int | None,
     actor_username: str | None,
 ) -> bool:
+    """Whether a download history row belongs to the actor, matched the same way as a task."""
     owner_user_id = normalize_positive_int(row.get("user_id"))
     if actor_user_id is not None and owner_user_id is not None:
         return owner_user_id == actor_user_id
@@ -82,6 +87,7 @@ def _queue_task_visible_to_actor(
     actor_user_id: int | None,
     actor_username: str | None,
 ) -> bool:
+    """Whether the actor may see a live queue task: admins see all, others only their own."""
     if is_admin:
         return True
 
@@ -117,10 +123,64 @@ def _attachment_filename_options(download_name: str) -> dict[str, str]:
     return {"filename": download_name}
 
 
-def _zip_download_response(file_paths: list[str], task: DownloadTask) -> Response:
-    """Send a multi-file download (audiobook chapters, a pack) as one streamed ZIP."""
+def _delivered_opener(identities: dict[str, str]) -> Callable[[str], BinaryIO]:
+    """Open a file of a live download only while it is still the file delivered."""
+
+    def opener(path: str) -> BinaryIO:
+        handle = open_delivered_file(path, identities.get(path))
+        if handle is None:
+            msg = "a file of the download is not the file that was delivered"
+            raise OSError(msg)
+        return handle
+
+    return opener
+
+
+def _all_delivered(file_paths: list[str], identities: dict[str, str]) -> bool:
+    """Check every file of a download before anything is sent, holding one open at a time."""
+    for path in file_paths:
+        handle = open_delivered_file(path, identities.get(path))
+        if handle is None:
+            return False
+        handle.close()
+    return True
+
+
+def _send_delivered_file(handle: BinaryIO, download_name: str) -> Response:
+    """Send an already opened file, closing it if the response cannot be built."""
+    try:
+        result = os.fstat(handle.fileno())
+        response = send_file(
+            handle,
+            download_name=download_name,
+            as_attachment=True,
+            conditional=False,
+            last_modified=result.st_mtime,
+        )
+        # send_file cannot size an open file, so it would leave out the length (and with
+        # it download progress) and answer a Range request with the whole file.
+        response.content_length = result.st_size
+        response.make_conditional(
+            request.environ, accept_ranges=True, complete_length=result.st_size
+        )
+    except BaseException:
+        handle.close()
+        raise
+    return response
+
+
+def _zip_download_response(
+    file_paths: list[str], identities: dict[str, str], task: DownloadTask
+) -> Response:
+    """Send a multi-file download (audiobook chapters, a pack) as one streamed ZIP.
+
+    Each file is opened and checked again as the archive reaches it, so only one is
+    open at a time; one that changed after the check up front ends the archive there.
+    """
     download_name = build_filename(task.title or "download", task.author, task.year, "zip")
-    response = Response(stream_zip(file_paths), mimetype="application/zip")
+    response = Response(
+        stream_zip(file_paths, _delivered_opener(identities)), mimetype="application/zip"
+    )
     response.headers.set(
         "Content-Disposition", "attachment", **_attachment_filename_options(download_name)
     )
@@ -144,6 +204,10 @@ def register_queue_routes(
     """
 
     def _resolve_queue_actor() -> tuple[bool, int | None, str | None, Response | None]:
+        """Return ``(is_admin, db_user_id, username, error)`` for the session.
+
+        ``error`` is a response to send back when a non-admin has no usable identity.
+        """
         is_admin, db_user_id, can_access_status = resolve_status_scope()
         actor_username = session.get("user_id")
         normalized_actor_username = actor_username if isinstance(actor_username, str) else None
@@ -244,17 +308,14 @@ def register_queue_routes(
                         if history_row is not None:
                             owner_user_id = history_row.get("user_id")
                             if is_admin or owner_user_id == db_user_id:
-                                download_path = (
-                                    DownloadHistoryService._resolve_existing_download_path(
-                                        history_row.get("download_path")
-                                    )
+                                download_path = normalize_optional_text(
+                                    history_row.get("download_path")
                                 )
-                                if download_path:
-                                    return send_file(
-                                        download_path,
-                                        download_name=Path(download_path).name,
-                                        as_attachment=True,
-                                    )
+                                handle = open_delivered_file(
+                                    download_path, history_row.get("download_identity")
+                                )
+                                if download_path and handle is not None:
+                                    return _send_delivered_file(handle, Path(download_path).name)
 
                 # Book data not found or not available
                 return jsonify({"error": "File not found"}), 404
@@ -269,11 +330,17 @@ def register_queue_routes(
                 ):
                     return jsonify({"error": "File not found"}), 404
 
+            identities = book_info.download_identities if book_info is not None else {}
             if book_info is not None and len(file_paths) > 1:
-                return _zip_download_response(file_paths, book_info)
+                if not _all_delivered(file_paths, identities):
+                    return jsonify({"error": "File not found"}), 404
+                return _zip_download_response(file_paths, identities, book_info)
 
+            handle = open_delivered_file(file_paths[0], identities.get(file_paths[0]))
+            if handle is None:
+                return jsonify({"error": "File not found"}), 404
             file_name = book_info.get_filename() if book_info is not None else Path(book_id).name
-            return send_file(file_paths[0], download_name=file_name, as_attachment=True)
+            return _send_delivered_file(handle, file_name)
 
         except _OPERATIONAL_ERRORS as e:
             # The details are logged. The message of an OSError names the file's path on the server,
@@ -346,7 +413,7 @@ def register_queue_routes(
             response.headers["X-Cache"] = "MISS"
         except _IMPORT_OPERATIONAL_ERRORS as e:
             logger.error_trace(f"Cover fetch error: {e}")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Could not fetch the cover image"}), 500
         else:
             return response
 
@@ -398,7 +465,7 @@ def register_queue_routes(
             return jsonify({"error": "Failed to cancel download or book not found"}), 404
         except _OPERATIONAL_ERRORS as e:
             logger.error_trace(f"Cancel download error: {e}")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Could not cancel the download"}), 500
 
     @app.route("/api/download/<path:book_id>/retry", methods=["POST"])
     @login_required
@@ -479,7 +546,7 @@ def register_queue_routes(
             return jsonify({"error": error or "Download cannot be retried"}), 409
         except _OPERATIONAL_ERRORS as e:
             logger.error_trace(f"Retry download error: {e}")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Could not retry the download"}), 500
 
     @app.route("/api/queue/<path:book_id>/priority", methods=["PUT"])
     @login_required
@@ -531,7 +598,7 @@ def register_queue_routes(
             return jsonify({"error": "Invalid priority value"}), 400
         except _OPERATIONAL_ERRORS as e:
             logger.error_trace(f"Set priority error: {e}")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Could not set the priority"}), 500
 
     @app.route("/api/queue/reorder", methods=["POST"])
     @login_required
@@ -587,7 +654,7 @@ def register_queue_routes(
             return jsonify({"error": "Failed to reorder queue"}), 500
         except _OPERATIONAL_ERRORS as e:
             logger.error_trace(f"Reorder queue error: {e}")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Could not reorder the queue"}), 500
 
     @app.route("/api/queue/order", methods=["GET"])
     @login_required
@@ -617,7 +684,7 @@ def register_queue_routes(
             return jsonify({"queue": queue_order})
         except _OPERATIONAL_ERRORS as e:
             logger.error_trace(f"Queue order error: {e}")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Could not read the queue order"}), 500
 
     @app.route("/api/downloads/active", methods=["GET"])
     @login_required
@@ -647,4 +714,4 @@ def register_queue_routes(
             return jsonify({"active_downloads": active_downloads})
         except _OPERATIONAL_ERRORS as e:
             logger.error_trace(f"Active downloads error: {e}")
-            return jsonify({"error": str(e)}), 500
+            return jsonify({"error": "Could not read the active downloads"}), 500

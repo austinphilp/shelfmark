@@ -47,6 +47,10 @@ class FieldBase:
     requires_restart: bool = False  # Whether changing this setting requires a container restart
     universal_only: bool = False  # Only show in Universal search mode (hide in Direct mode)
     hidden_in_ui: bool = False  # Keep field in schema/save path but hide default renderer
+    # State of the running process, such as whether Tor is routing. It is read from here on
+    # every request and never saved, synced from the environment or read back from a config
+    # file, so it can't go stale when the container is recreated differently.
+    live_value: Callable[[], object] | None = None
 
     def get_env_var_name(self) -> str:
         """Get the environment variable name for this field."""
@@ -530,8 +534,8 @@ def initialize_default_configs() -> bool:
             # Collect default values for all fields
             defaults = {}
             for field in iter_value_fields(tab):
-                # Only include fields that have a non-None default
-                if field.default is not None:
+                # Only include fields that have a non-None default; live ones aren't saved
+                if field.default is not None and field.live_value is None:
                     defaults[field.key] = field.default
 
             # Create config file with defaults if we have any
@@ -574,6 +578,9 @@ def sync_env_to_config() -> None:
         for settings_field in iter_value_fields(tab):
             # Skip fields that don't support ENV vars
             if not getattr(settings_field, "env_supported", True):
+                continue
+
+            if settings_field.live_value is not None:
                 continue
 
             has_env_value, parsed_value = _get_env_value_for_field(settings_field)
@@ -856,6 +863,10 @@ def migrate_download_to_browser_settings() -> None:
 
 def get_setting_value(field: FieldBase, tab_name: str) -> object:
     """Resolve the effective value for a settings field."""
+    # 0. A live field is whatever the running process says it is
+    if field.live_value is not None:
+        return field.live_value()
+
     # 1. Check environment variable (if supported for this field)
     has_env_value, parsed_env_value = _get_env_value_for_field(field)
     if has_env_value:
@@ -917,13 +928,57 @@ def _normalize_mirror_env_urls(values: list[str]) -> list[str]:
     return normalized
 
 
+# Environment variables the running process wrote itself, name -> value. The proxy fields
+# share their names with the standard HTTP_PROXY/HTTPS_PROXY/NO_PROXY variables, which
+# network.apply_proxy_environment() writes from those same settings; a value Shelfmark wrote
+# is not deployment configuration, so it must not count as "set via env" and lock the field.
+_PROCESS_WRITTEN_ENV: dict[str, str] = {}
+# What the deployment had set in a variable Shelfmark then wrote over, name -> value. The
+# container's NO_PROXY gains the local-address entries, and its field stays set via env.
+_DEPLOYMENT_ENV: dict[str, str] = {}
+
+
+def set_process_env(name: str, value: str | None, *, deployment: str | None = None) -> None:
+    """Set or remove an environment variable and record it as written by Shelfmark.
+
+    ``deployment`` is the value the deployment gave, when Shelfmark writes over one; the
+    settings keep reading that value.
+    """
+    _DEPLOYMENT_ENV.pop(name, None)
+    if value is None:
+        os.environ.pop(name, None)
+        _PROCESS_WRITTEN_ENV.pop(name, None)
+    else:
+        os.environ[name] = value
+        _PROCESS_WRITTEN_ENV[name] = value
+        if deployment is not None:
+            _DEPLOYMENT_ENV[name] = deployment
+
+
+def is_process_written_env(name: str) -> bool:
+    """Whether the variable's current value is one Shelfmark wrote, not one it was given."""
+    current = os.environ.get(name)
+    return current is not None and _PROCESS_WRITTEN_ENV.get(name) == current
+
+
+def _deployment_env_value(name: str) -> str | None:
+    """The variable's value as the deployment set it, ignoring what Shelfmark wrote."""
+    if is_process_written_env(name):
+        return _DEPLOYMENT_ENV.get(name)
+    return os.environ.get(name)
+
+
 def _get_env_value_for_field(field: FieldBase) -> tuple[bool, object | None]:
-    """Return parsed env-backed value for a field, including legacy mirror aliases."""
+    """Return parsed env-backed value for a field, including legacy mirror aliases.
+
+    A value Shelfmark wrote itself (``set_process_env``) is ignored, so a setting is only
+    treated as set via env when the deployment set it, and reads the deployment's value.
+    """
     if not field.env_supported:
         return False, None
 
     env_var_name = field.get_env_var_name()
-    env_value = os.environ.get(env_var_name)
+    env_value = _deployment_env_value(env_var_name)
     if env_value is not None:
         parsed = _parse_env_value(env_value, field)
         if field.key in {
@@ -1138,6 +1193,10 @@ def serialize_field(
         elif isinstance(field, TableField) and (value is None or not isinstance(value, list)):
             value = []
 
+        if isinstance(field, PasswordField):
+            # Passwords are masked in the UI and never echoed back to the API.
+            value = ""
+
         result["value"] = value if value is not None else ""
         result["fromEnv"] = is_value_from_env(field)
 
@@ -1213,7 +1272,26 @@ def execute_action(
                     # Check if callback accepts current_values parameter
                     sig = inspect.signature(settings_field.callback)
                     if "current_values" in sig.parameters:
-                        return settings_field.callback(current_values=current_values or {})
+                        values_to_pass = dict(current_values or {})
+                        if values_to_pass:
+                            field_map = {
+                                key: field
+                                for key, (field, _) in get_settings_field_map(
+                                    tab_name=tab_name
+                                ).items()
+                            }
+                            # Never hand an empty password value of this tab to
+                            # an action callback: let it fall back to the stored
+                            # secret exactly as when the key is absent.
+                            for key, value in list(values_to_pass.items()):
+                                field = field_map.get(key)
+                                if (
+                                    field is not None
+                                    and isinstance(field, PasswordField)
+                                    and not value
+                                ):
+                                    values_to_pass.pop(key, None)
+                        return settings_field.callback(current_values=values_to_pass)
                     return settings_field.callback()
                 except Exception as e:
                     logger.exception("Action %s failed", action_key)
@@ -1309,6 +1387,9 @@ def update_settings(tab_name: str, values: dict[str, Any]) -> dict[str, Any]:
             continue
 
         field = field_map[key]
+        if field.live_value is not None:
+            skipped_unknown.append(key)
+            continue
         if is_value_from_env(field):
             skipped_env.append(key)
             continue
@@ -1359,14 +1440,24 @@ def update_settings(tab_name: str, values: dict[str, Any]) -> dict[str, Any]:
 
     # Save to config file
     if save_config_file(tab_name, values_to_save):
-        # Refresh the config singleton so live settings take effect immediately
+        # Refresh the config singleton so live settings take effect immediately. Forced:
+        # the file just changed, so a refresh in the last 50 ms must not stand in for it.
         config_obj = None
         try:
             from shelfmark.core.config import config as config_obj
 
-            config_obj.refresh()
+            config_obj.refresh(force=True)
         except ImportError:
             config_obj = None  # Config module not yet available during initial setup
+
+        # Keep the proxy variables in step (any tab: a service URL can change NO_PROXY)
+        if config_obj is not None:
+            try:
+                from shelfmark.download.network import apply_proxy_environment
+
+                apply_proxy_environment()
+            except _SETTINGS_LIVE_APPLY_ERRORS as e:
+                logger.warning("Failed to apply proxy settings to the environment: %s", e)
 
         # Apply DNS settings changes live (network tab)
         dns_keys = {"CUSTOM_DNS", "CUSTOM_DNS_MANUAL", "USE_DOH"}

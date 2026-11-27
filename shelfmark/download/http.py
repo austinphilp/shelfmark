@@ -5,7 +5,7 @@ import time
 from http import HTTPStatus
 from io import BytesIO
 from tempfile import SpooledTemporaryFile
-from typing import TYPE_CHECKING, BinaryIO, NoReturn
+from typing import TYPE_CHECKING, Literal, NoReturn, overload
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import requests
@@ -20,7 +20,6 @@ from shelfmark.core.logger import setup_logger
 from shelfmark.core.request_helpers import coerce_bool, normalize_positive_int
 from shelfmark.download import network
 from shelfmark.download.activity import release_activity_grace, request_activity_grace
-from shelfmark.download.network import get_proxies, get_ssl_verify
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -185,7 +184,9 @@ def _apply_cf_bypass(url: str, headers: dict) -> dict:
 
 
 # Network settings
-REQUEST_TIMEOUT = (5, 10)  # (connect, read)
+# Anna's Archive's slow servers pause well past 10s, mid-file or before the first byte (#1732).
+# Keep the read below the orchestrator's 5-minute stall timeout, which ends a stuck download.
+REQUEST_TIMEOUT = (5, 60)  # (connect, read)
 MAX_DOWNLOAD_RETRIES = 2
 MAX_RESUME_ATTEMPTS = 3
 
@@ -348,7 +349,7 @@ def html_get_page(
     allow_bypasser_fallback: bool = True,
     include_response_url: bool = False,
     success_delay: float = 1.0,
-    session: requests.Session | None = None,
+    session: network.NetworkSession | None = None,
 ) -> str | tuple[str, str]:
     """Fetch HTML content from a URL with retry mechanism.
 
@@ -367,7 +368,8 @@ def html_get_page(
         include_response_url: If True, return `(html, final_url)` to expose the
             resolved response URL after redirects.
         success_delay: Optional delay (seconds) after successful fetch.
-        session: Optional requests session to reuse across attempts.
+        session: Optional network session to reuse across attempts. It must be a
+            ``NetworkSession`` so the proxy and TLS settings still apply.
 
     """
 
@@ -561,10 +563,9 @@ def html_get_page(
             while True:
                 # Try with CF cookies/UA if available (from previous bypass)
                 cookies = _apply_cf_bypass(current_url, headers)
-                request_client = session or requests
+                request_client = session or network.get_session()
                 response = request_client.get(
                     current_url,
-                    proxies=get_proxies(current_url),
                     timeout=REQUEST_TIMEOUT,
                     # Handshake cookies win. They were issued by *this* exchange, so by
                     # definition they are fresher than anything the store holds, and the
@@ -577,7 +578,6 @@ def html_get_page(
                     cookies={**cookies, **handshake_cookies},
                     headers=headers,
                     allow_redirects=allow_redirects,
-                    verify=get_ssl_verify(current_url),
                     hooks=network.REDIRECT_GUARD_HOOKS,
                 )
 
@@ -874,6 +874,46 @@ def html_get_page(
     )
 
 
+@overload
+def download_url(
+    link: str,
+    size: str = "",
+    progress_callback: Callable[[float], None] | None = None,
+    cancel_flag: Event | None = None,
+    _selector: network.AAMirrorSelector | None = None,
+    status_callback: Callable[[str, str | None], None] | None = None,
+    referer: str | None = None,
+    spool_to_disk: Literal[False] = False,
+) -> BytesIO | None: ...
+
+
+@overload
+def download_url(
+    link: str,
+    size: str = "",
+    progress_callback: Callable[[float], None] | None = None,
+    cancel_flag: Event | None = None,
+    _selector: network.AAMirrorSelector | None = None,
+    status_callback: Callable[[str, str | None], None] | None = None,
+    referer: str | None = None,
+    *,
+    spool_to_disk: Literal[True],
+) -> SpooledTemporaryFile[bytes] | None: ...
+
+
+@overload
+def download_url(
+    link: str,
+    size: str,
+    progress_callback: Callable[[float], None] | None,
+    cancel_flag: Event | None,
+    _selector: network.AAMirrorSelector | None,
+    status_callback: Callable[[str, str | None], None] | None,
+    referer: str | None,
+    spool_to_disk: Literal[True],
+) -> SpooledTemporaryFile[bytes] | None: ...
+
+
 def download_url(
     link: str,
     size: str = "",
@@ -883,8 +923,11 @@ def download_url(
     status_callback: Callable[[str, str | None], None] | None = None,
     referer: str | None = None,
     spool_to_disk: bool = False,
-) -> BinaryIO | None:
-    """Download content from URL with automatic retry and resume support."""
+) -> BytesIO | SpooledTemporaryFile[bytes] | None:
+    """Download content from URL with automatic retry and resume support.
+
+    Returns a ``BytesIO``, or a ``SpooledTemporaryFile`` when ``spool_to_disk`` is set.
+    """
     selector = _selector or network.AAMirrorSelector()
     current_url = selector.rewrite(link)
     try:
@@ -913,6 +956,7 @@ def download_url(
         )
         bytes_downloaded = 0
         returned = False
+        response = None
 
         try:
             try:
@@ -925,14 +969,12 @@ def download_url(
                 logger.info("Downloading (attempt %s/%s)", attempt + 1, MAX_DOWNLOAD_RETRIES)
                 # Try with CF cookies/UA if available
                 cookies = _apply_cf_bypass(current_url, headers)
-                response = requests.get(
+                response = network.get_session().get(
                     current_url,
                     stream=True,
-                    proxies=get_proxies(current_url),
                     timeout=REQUEST_TIMEOUT,
                     cookies=cookies,
                     headers=headers,
-                    verify=get_ssl_verify(current_url),
                     hooks=network.REDIRECT_GUARD_HOOKS,
                 )
                 response.raise_for_status()
@@ -1044,6 +1086,9 @@ def download_url(
                 return buffer
 
         finally:
+            # The shared session pools connections: release this one on every exit path.
+            if response is not None:
+                response.close()
             if not returned:
                 buffer.close()
 
@@ -1071,13 +1116,13 @@ def _is_configured_zlib_host(hostname: str | None) -> bool:
 
 def _try_resume(
     url: str,
-    buffer: BinaryIO,
+    buffer: BytesIO | SpooledTemporaryFile[bytes],
     start_byte: int,
     total_size: float,
     progress_callback: Callable[[float], None] | None,
     cancel_flag: Event | None,
     base_headers: dict | None = None,
-) -> BinaryIO | None:
+) -> BytesIO | SpooledTemporaryFile[bytes] | None:
     """Try to resume an interrupted download."""
     for attempt in range(MAX_RESUME_ATTEMPTS):
         logger.info(
@@ -1088,6 +1133,7 @@ def _try_resume(
         )
         time.sleep(_backoff_delay(attempt + 1, base=0.5, cap=5.0))
 
+        response = None
         try:
             # Try with CF cookies/UA if available
             resume_headers = {
@@ -1095,14 +1141,12 @@ def _try_resume(
                 "Range": f"bytes={start_byte}-",
             }
             cookies = _apply_cf_bypass(url, resume_headers)
-            response = requests.get(
+            response = network.get_session().get(
                 url,
                 stream=True,
-                proxies=get_proxies(url),
                 timeout=REQUEST_TIMEOUT,
                 headers=resume_headers,
                 cookies=cookies,
-                verify=get_ssl_verify(url),
                 hooks=network.REDIRECT_GUARD_HOOKS,
             )
 
@@ -1141,6 +1185,10 @@ def _try_resume(
             logger.debug("Resume attempt %s failed: %s", attempt + 1, type(e).__name__)
         else:
             return buffer
+        finally:
+            # Release the pooled connection, also when returning early.
+            if response is not None:
+                response.close()
 
     logger.warning("Resume failed after %s attempts", MAX_RESUME_ATTEMPTS)
     return None

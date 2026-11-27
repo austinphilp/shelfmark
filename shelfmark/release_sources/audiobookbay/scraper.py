@@ -1,18 +1,23 @@
 """Web scraping functions for AudiobookBay."""
 
+import base64
 import re
 import time
 from threading import Lock
+from typing import TYPE_CHECKING
 from urllib.parse import quote, quote_plus
 
-import requests
 from bs4 import BeautifulSoup
 
 from shelfmark.core.config import config
 from shelfmark.core.logger import setup_logger
 from shelfmark.download import http as downloader
+from shelfmark.download.network import NetworkSession
 from shelfmark.download.postprocess.packs import PackFile
 from shelfmark.release_sources.audiobookbay.utils import normalize_search_punctuation
+
+if TYPE_CHECKING:
+    from bs4.element import Tag
 
 logger = setup_logger(__name__)
 
@@ -119,6 +124,26 @@ def _encode_search_query(query: str, *, exact_phrase: bool) -> str:
     return quote_plus(search_query)
 
 
+def _decode_post(post: Tag) -> Tag | BeautifulSoup:
+    """Decode ABB's base64-encoded post markup when present.
+
+    ABB serves post content base64-encoded inside a hidden ``.post`` div and
+    decodes it client-side with JavaScript; the decoded payload is the classic
+    ``.postTitle``/``.postInfo``/``.postContent`` markup. Plain-markup posts
+    (older mirrors) are returned unchanged, so never assume base64.
+    """
+    raw = "".join(post.get_text(strip=True).split())
+    if not raw or len(raw) < 32:
+        return post
+    try:
+        html = base64.b64decode(raw, validate=True).decode("utf-8", "replace")
+    except ValueError:
+        return post
+    if "postTitle" not in html:
+        return post
+    return BeautifulSoup(html, "html.parser")
+
+
 def _normalize_result_url(url: str, hostname: str) -> str:
     """Normalize ABB result URLs to absolute HTTPS URLs."""
     normalized_url = (url or "").strip()
@@ -135,7 +160,7 @@ def _normalize_result_url(url: str, hostname: str) -> str:
 
 def _bootstrap_abb_session(
     hostname: str,
-    session: requests.Session,
+    session: NetworkSession,
     retry_attempts: int,
 ) -> None:
     """Warm up ABB session cookies (best effort)."""
@@ -174,7 +199,7 @@ def search_audiobookbay(
     # the search returns nothing at all rather than merely ranking worse.
     query = normalize_search_punctuation(query)
     rate_limit_delay = _coerce_non_negative_float(config.get("ABB_RATE_LIMIT_DELAY", 1.0), 1.0)
-    session = requests.Session()
+    session = NetworkSession()
 
     # Bootstrap ABB session cookie (PHPSESSID). ABB increasingly serves reliable
     # search/detail pages only after session initialization, similar to browsers.
@@ -211,7 +236,7 @@ def search_audiobookbay(
             # If page 1 fails, refresh the session and retry the exact same URL.
             if page == 1 and (not page_html or was_home_redirect):
                 for refresh_attempt in range(1, FIRST_PAGE_SESSION_REFRESH_ATTEMPTS + 1):
-                    session = requests.Session()
+                    session = NetworkSession()
                     _bootstrap_abb_session(hostname, session, SEARCH_PAGE_RETRY_ATTEMPTS)
                     page_html, final_url = downloader.html_get_page(
                         primary_url,
@@ -249,12 +274,13 @@ def search_audiobookbay(
             # Parse HTML
             soup = BeautifulSoup(page_html, "html.parser")
 
-            # Extract book entries
-            posts = soup.select(".post")
+            # Extract book entries (decoding ABB's base64-wrapped markup when present)
+            posts = [_decode_post(p) for p in soup.select(".post")]
             if not posts:
                 # No more results
                 break
 
+            parsed_before = len(results)
             for post in posts:
                 try:
                     # Extract title
@@ -351,6 +377,16 @@ def search_audiobookbay(
                     logger.debug("Skipping post due to error: %s", e)
                     continue
 
+            # A page with .post elements that all fail to parse usually means ABB
+            # changed its markup; without this the source silently returns [].
+            if len(results) == parsed_before:
+                logger.warning(
+                    "ABB page %s: found %d .post elements but parsed 0 results, "
+                    "site markup may have changed",
+                    page,
+                    len(posts),
+                )
+
             # Rate limiting delay between pages
             if page < max_pages and rate_limit_delay > 0:
                 time.sleep(rate_limit_delay)
@@ -389,7 +425,7 @@ def clear_detail_page_cache() -> None:
 
 
 def _fetch_detail_page_once(details_url: str, hostname: str) -> str:
-    session = requests.Session()
+    session = NetworkSession()
     _bootstrap_abb_session(hostname, session, DETAIL_PAGE_RETRY_ATTEMPTS)
     return _coerce_markup_to_html(
         downloader.html_get_page(

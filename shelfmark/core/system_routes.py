@@ -15,6 +15,7 @@ from werkzeug.wrappers import Response
 from shelfmark.config.env import BUILD_VERSION, RELEASE_VERSION
 from shelfmark.config.settings import _SUPPORTED_BOOK_LANGUAGE
 from shelfmark.core import search_deadline
+from shelfmark.core.api_errors import error_response
 from shelfmark.core.config import config as app_config
 from shelfmark.core.logger import setup_logger
 from shelfmark.core.request_helpers import normalize_optional_text
@@ -36,6 +37,7 @@ _BASE_TAG = '<base href="/" data-shelfmark-base />'
 
 
 def _raise_runtime_error(message: str) -> NoReturn:
+    """Raise RuntimeError with the message, for raising inside a try block (ruff TRY301)."""
     raise RuntimeError(message)
 
 
@@ -80,6 +82,7 @@ def register_system_routes(
         @login_required
         @wraps(f)
         def decorated_function(*args: object, **kwargs: object) -> Response | tuple[Response, int]:
+            """Return 403 to a signed-in user who is not an admin, otherwise run the route."""
             if resolve_auth_mode() != "none" and not session.get("is_admin", False):
                 return jsonify({"error": "Admin access required"}), 403
             return f(*args, **kwargs)
@@ -87,6 +90,7 @@ def register_system_routes(
         return decorated_function
 
     def _base_href() -> str:
+        """The href for the page's base tag: the configured base path with a trailing slash."""
         base_path = get_base_path()
         if not base_path:
             return "/"
@@ -325,10 +329,10 @@ def register_system_routes(
                 logger.error_trace(
                     f"Debug script error: {e}, stdout: {e.stdout}, stderr: {e.stderr}"
                 )
-                return jsonify({"error": f"Debug script failed: {e.stderr}"}), 500
+                return error_response(f"Debug script failed: {e.stderr}", 500)
             except _OPERATIONAL_ERRORS as e:
                 logger.error_trace(f"Debug endpoint error: {e}")
-                return jsonify({"error": str(e)}), 500
+                return jsonify({"error": "Could not create the debug file"}), 500
 
         @app.route("/api/restart", methods=["GET"])
         @admin_required

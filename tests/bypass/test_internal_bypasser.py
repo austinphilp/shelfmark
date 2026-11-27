@@ -5,6 +5,8 @@ from pathlib import Path
 
 import pytest
 
+from shelfmark.download.network import get_session as _shared_session
+
 
 def test_diamwall_is_detected_until_the_challenge_clears():
     import shelfmark.bypass.internal_bypasser as internal_bypasser
@@ -417,7 +419,7 @@ def test_try_with_cached_cookies_returns_none_on_request_exception(monkeypatch):
     def _raise(*_args, **_kwargs):
         raise requests.RequestException("boom")
 
-    monkeypatch.setattr(internal_bypasser.requests, "get", _raise)
+    monkeypatch.setattr(_shared_session(), "get", _raise)
 
     assert internal_bypasser._try_with_cached_cookies("https://example.com", "example.com") is None
 
@@ -747,3 +749,61 @@ def test_helper_watchdog_waits_while_its_parent_is_alive(monkeypatch):
     internal_bypasser._watch_parent_process(999, interval=0.5)
 
     assert sleeps == [0.5, 0.5]
+
+
+def test_host_resolver_rules_use_the_system_resolvers_address_family(monkeypatch):
+    """An IPv6-only host (e.g. NAT64) must not be pinned to an unreachable IPv4 address."""
+    import socket
+
+    import shelfmark.bypass.internal_bypasser as internal_bypasser
+
+    answers = {
+        "aa.v6": [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("64:ff9b::ba02:a3ae", 443, 0, 0))],
+        "aa.v4": [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("186.2.163.174", 443))],
+    }
+    calls: list[dict[str, object]] = []
+
+    def _getaddrinfo(host, port, *args, **kwargs):
+        calls.append({"args": args, **kwargs})
+        return answers[host]
+
+    monkeypatch.setattr(
+        internal_bypasser.network,
+        "get_available_aa_urls",
+        lambda: ["https://aa.v6", "https://aa.v4"],
+    )
+    monkeypatch.setattr(internal_bypasser.socket, "getaddrinfo", _getaddrinfo)
+
+    assert internal_bypasser._build_host_resolver_rules() == [
+        "MAP aa.v6 [64:ff9b::ba02:a3ae]",
+        "MAP aa.v4 186.2.163.174",
+    ]
+    assert all(socket.AF_INET not in call["args"] and "family" not in call for call in calls)
+
+
+@pytest.mark.parametrize("wrapper", ["system_failover", "custom"])
+def test_host_resolver_rules_work_with_the_custom_dns_wrappers(monkeypatch, wrapper):
+    """With custom DNS on, ``socket.getaddrinfo`` is a wrapper that names its parameters.
+
+    It takes ``socket_type``, not the stdlib's ``type``, so a ``type=`` keyword raised
+    TypeError and no host was pre-resolved.
+    """
+    import socket
+
+    import shelfmark.bypass.internal_bypasser as internal_bypasser
+    from shelfmark.download import network
+
+    answer = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("186.2.163.174", 443))]
+    monkeypatch.setattr(network, "original_getaddrinfo", lambda *args: answer)
+    if wrapper == "system_failover":
+        resolver = network.create_system_failover_getaddrinfo()
+    else:
+        resolver = network.create_custom_getaddrinfo(
+            lambda host: [], lambda host: [], lambda host: True
+        )
+    monkeypatch.setattr(
+        internal_bypasser.network, "get_available_aa_urls", lambda: ["https://aa.v4"]
+    )
+    monkeypatch.setattr(internal_bypasser.socket, "getaddrinfo", resolver)
+
+    assert internal_bypasser._build_host_resolver_rules() == ["MAP aa.v4 186.2.163.174"]

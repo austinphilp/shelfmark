@@ -4,7 +4,7 @@ ARG BUILDPLATFORM
 ARG BUILDARCH
 
 # Frontend build stage.
-FROM --platform=$BUILDPLATFORM node:24-alpine@sha256:ebfe2f90462722a7a4de65e91990e97fe0d401c70e0e762c5b53302f905ec1c1 AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5 AS frontend-builder
 
 # Helpful debug output to see what platforms BuildKit thinks it's using
 RUN echo "BUILDPLATFORM=$BUILDPLATFORM BUILDARCH=$BUILDARCH TARGETPLATFORM=$TARGETPLATFORM TARGETARCH=$TARGETARCH"
@@ -28,10 +28,10 @@ RUN npm run build
 # than copied into the image. A COPY here would land ~24 MB in a `base` layer that
 # every published image inherits, and a later `rm` cannot take it back out again --
 # a RUN adds a layer, it does not rewrite the one underneath.
-FROM ghcr.io/astral-sh/uv:0.13.6@sha256:af22a52f5eafef3d78e551599d405c02df61919d18028f0cea8eda93bc9986d0 AS uv
+FROM ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d AS uv
 
 # Use python-slim as the base image
-FROM python:3.14.9-slim@sha256:35caba83af2fe6da9a5d922f9b0156f21d1246a48278c58a08bd253303ba42e8 AS base
+FROM python:3.14.10-slim@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f AS base
 
 # Set shell to bash with pipefail option
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -74,7 +74,6 @@ RUN apt-get update && \
     gosu \
     # --- Tor support (activated via USING_TOR=true) ---
     tor \
-    supervisor \
     iptables \
     # --- WireGuard support (activated via USING_WIREGUARD=true) ---
     wireguard-tools \
@@ -112,6 +111,13 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     --mount=from=uv,source=/uv,target=/usr/local/bin/uv \
     uv sync --locked --no-default-groups
 
+# supervisor comes from PyPI (pinned in pyproject.toml, so Dependabot sees it) and not from
+# apt, where it drags in Debian's Python 3.13. tor.sh and wireguard.sh call it by the Debian
+# paths and write their config under /etc/supervisor, so keep both.
+RUN mkdir -p /etc/supervisor && \
+    ln -s /app/.venv/bin/supervisord /usr/bin/supervisord && \
+    ln -s /app/.venv/bin/supervisorctl /usr/bin/supervisorctl
+
 # Runtime dependencies are installed into /app/.venv during the build. Remove the
 # base image's system pip so stale installer CVEs do not ship in the final image.
 RUN rm -rf \
@@ -148,30 +154,47 @@ ENTRYPOINT ["/usr/bin/dumb-init", "--"]
 
 FROM base AS shelfmark
 
-# --- Chromium (PINNED to 156.0.8078.73) ---
-ARG CHROMIUM_VERSION=156.0.8078.73-1~deb13u1
-ARG CHROMIUM_SNAPSHOT=20261029T020000Z
-
-RUN echo "deb [check-valid-until=no] https://snapshot.debian.org/archive/debian-security/${CHROMIUM_SNAPSHOT}/ trixie-security main" \
-        > /etc/apt/sources.list.d/chromium-pin-snapshot.list && \
-    apt-get update -o Acquire::Retries=5 && \
+# --- Chromium (Debian's current build from trixie-security) ---
+#
+# Debian's software-GL stack (about 200MB installed) is not used: Chromium's WebGL
+# comes from its own bundled SwiftShader (--enable-unsafe-swiftshader in
+# _get_browser_args), not from Mesa's llvmpipe. On trixie it arrives as chromium ->
+# libgbm1 -> mesa-libgallium -> libllvm19 -> libz3-4 and xvfb -> libgl1 ->
+# libglx-mesa0 -> libgl1-mesa-dri, so removing the four would take chromium and xvfb
+# with them, and purging them by force leaves apt refusing to install anything.
+# Each is replaced by an empty package of the same name and version, held so apt keeps
+# it. A rename in a new Debian release (libllvm19, say) fails the build here.
+RUN apt-get update -o Acquire::Retries=5 && \
     apt-get install -y --no-install-recommends -o Acquire::Retries=5 \
     # For dumb display
     xvfb \
-    chromium=${CHROMIUM_VERSION} \
-    chromium-common=${CHROMIUM_VERSION} \
-    # For tkinter (pyautogui)
-    python3-tk \
+    chromium \
+    # For tkinter (pyautogui): the libraries this image's own _tkinter links against.
+    # Debian's python3-tk would pull in Debian's Python 3.13.
+    libtk8.6 libtcl8.6 \
     # For RAR extraction
     unrar-free && \
-    # Keep apt from "upgrading" chromium past the pin inside derived images
-    printf 'Package: chromium chromium-common\nPin: version %s\nPin-Priority: 1001\n' "${CHROMIUM_VERSION}" \
-        > /etc/apt/preferences.d/chromium-pin && \
-    rm /etc/apt/sources.list.d/chromium-pin-snapshot.list && \
     # Create symlink so rarfile library can find unrar
     ln -sf /usr/bin/unrar-free /usr/bin/unrar && \
     # Cleanup APT cache
     apt-get purge -y --auto-remove -o APT::AutoRemove::RecommendsImportant=false && \
+    # Swap Debian's software-GL stack for empty placeholders (see above). This has to
+    # stay in the RUN that installs it, or the files remain in that layer.
+    gl_stack="libgl1-mesa-dri mesa-libgallium libllvm19 libz3-4" && \
+    for pkg in $gl_stack; do \
+        mkdir -p "/tmp/placeholders/$pkg/DEBIAN" && \
+        dpkg-query -W -f='Package: ${Package}\nVersion: ${Version}\nArchitecture: ${Architecture}\nMulti-Arch: ${Multi-Arch}\nProvides: ${Provides}\nMaintainer: Shelfmark\nDescription: empty placeholder\n' "$pkg" \
+            | sed '/: $/d' > "/tmp/placeholders/$pkg/DEBIAN/control" && \
+        dpkg-deb --root-owner-group --build "/tmp/placeholders/$pkg" "/tmp/placeholders/$pkg.deb" \
+        || exit 1; \
+    done && \
+    dpkg -i /tmp/placeholders/*.deb && \
+    apt-mark hold $gl_stack && \
+    rm -rf /tmp/placeholders && \
+    # Fail the build if apt is left unable to install what entrypoint.sh installs
+    apt-get check && \
+    apt-get install -s --no-install-recommends ffmpeg strace > /dev/null && \
+    chromium --version && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
 

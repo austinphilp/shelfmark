@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from flask import Flask, Response, jsonify, request, session
 
+from shelfmark.core.api_errors import error_response
 from shelfmark.core.logger import setup_logger
 from shelfmark.core.notifications import (
     NotificationContext,
@@ -21,6 +22,7 @@ from shelfmark.core.request_helpers import (
     load_users_request_policy_settings,
     normalize_optional_text,
     normalize_positive_int,
+    populate_request_reviewers,
     populate_request_usernames,
 )
 from shelfmark.core.request_policy import (
@@ -304,6 +306,10 @@ def _prepare_request_create_arguments(
     user_db: UserDB,
     data: dict[str, Any],
 ) -> dict[str, Any]:
+    """Check a request payload against the policy and build create_request's arguments.
+
+    A book-level request in Download mode becomes a pending one when the actor may ask for it.
+    """
     db_user_id, db_gate = _require_db_user_id()
     if db_gate is not None or db_user_id is None:
         msg = "User identity is unavailable for request workflow"
@@ -404,6 +410,21 @@ def _prepare_request_create_arguments(
         )
 
     requested_level = str(request_level).strip().lower() if isinstance(request_level, str) else ""
+    if (
+        resolved_mode == PolicyMode.DOWNLOAD
+        and requested_level == "book"
+        and release_data is None
+        and (
+            bool(session.get("is_admin", False))
+            or coerce_bool(
+                effective.get("REQUESTS_ALLOW_BOOK_REQUEST_WITH_DOWNLOAD"), default=False
+            )
+        )
+    ):
+        # Everything can be downloaded here, but the user asked for the book itself (nothing to
+        # download yet, or no source has it): leave it for an admin instead of refusing it.
+        resolved_mode = PolicyMode.REQUEST_BOOK
+
     if resolved_mode == PolicyMode.REQUEST_BOOK and requested_level != "book":
         msg = "Policy requires book-level requests"
         raise RequestServiceError(
@@ -571,6 +592,7 @@ def register_request_routes(
 
     @app.route("/api/request-policy", methods=["GET"])
     def api_request_policy() -> ResponseReturnValue:
+        """The signed-in user's request policy, as the frontend needs it to label actions."""
         auth_gate = _require_request_endpoints_available(resolve_auth_mode)
         if auth_gate is not None:
             return auth_gate
@@ -633,6 +655,9 @@ def register_request_routes(
                 "requests_enabled": requests_enabled,
                 "is_admin": is_admin and on_behalf_of_user_id in (None, ""),
                 "allow_notes": coerce_bool(effective.get("REQUESTS_ALLOW_NOTES"), default=True),
+                "allow_book_request_with_download": coerce_bool(
+                    effective.get("REQUESTS_ALLOW_BOOK_REQUEST_WITH_DOWNLOAD"), default=False
+                ),
                 "defaults": {
                     "ebook": (
                         default_ebook_mode.value
@@ -834,6 +859,7 @@ def register_request_routes(
 
     @app.route("/api/requests", methods=["GET"])
     def api_list_requests() -> ResponseReturnValue:
+        """List the signed-in user's own requests, hiding the release an admin picked from a non-admin."""
         auth_gate = _require_request_endpoints_available(resolve_auth_mode)
         if auth_gate is not None:
             return auth_gate
@@ -860,7 +886,7 @@ def register_request_routes(
                 offset=offset,
             )
         except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
+            return error_response(str(exc), 400)
         if not session.get("is_admin", False):
             # A fulfilled request carries the release an admin picked (#1418).
             rows = [redact_request_row(row) for row in rows]
@@ -924,6 +950,7 @@ def register_request_routes(
 
     @app.route("/api/admin/requests", methods=["GET"])
     def api_admin_list_requests() -> ResponseReturnValue:
+        """List requests for an admin, filtered by ?status and paged by ?limit and ?offset."""
         auth_gate = _require_request_endpoints_available(resolve_auth_mode)
         if auth_gate is not None:
             return auth_gate
@@ -937,9 +964,10 @@ def register_request_routes(
         try:
             rows = user_db.list_requests(status=status, limit=limit, offset=offset)
         except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
+            return error_response(str(exc), 400)
 
         populate_request_usernames(rows, user_db)
+        populate_request_reviewers(rows, user_db)
 
         return jsonify(rows)
 
@@ -1088,6 +1116,36 @@ def register_request_routes(
         )
 
         return jsonify(updated)
+
+    @app.route("/api/admin/requests/rejected-hidden", methods=["GET"])
+    def api_admin_list_hidden_rejected() -> ResponseReturnValue:
+        """Ids of the rejected requests an admin hid from the Rejected view."""
+        auth_gate = _require_request_endpoints_available(resolve_auth_mode)
+        if auth_gate is not None:
+            return auth_gate
+        if not session.get("is_admin", False):
+            return jsonify({"error": "Admin access required"}), 403
+        return jsonify({"request_ids": user_db.list_hidden_rejected_request_ids()})
+
+    @app.route("/api/admin/requests/<int:request_id>/rejected-hidden", methods=["POST"])
+    def api_admin_set_rejected_hidden(request_id: int) -> ResponseReturnValue:
+        """Hide or show a rejected request in the Rejected view; 409 if it is not rejected."""
+        auth_gate = _require_request_endpoints_available(resolve_auth_mode)
+        if auth_gate is not None:
+            return auth_gate
+        _admin_user_id, admin_gate = _require_admin_user_id()
+        if admin_gate is not None:
+            return admin_gate
+
+        data = request.get_json(silent=True) or {}
+        hidden = data.get("hidden") if isinstance(data, dict) else None
+        if not isinstance(hidden, bool):
+            return jsonify({"error": "hidden must be true or false"}), 400
+        if not user_db.set_rejected_request_hidden(request_id, hidden=hidden):
+            return _error_response(
+                "Only a rejected request can be hidden", 409, code="stale_transition"
+            )
+        return jsonify({"request_id": request_id, "hidden": hidden})
 
     @app.route("/api/admin/requests/<int:request_id>/reopen", methods=["POST"])
     def api_admin_reopen_request(request_id: int) -> ResponseReturnValue:

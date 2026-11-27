@@ -20,7 +20,7 @@ from shelfmark.core.settings_registry import (
 )
 from shelfmark.core.utils import get_hardened_xmlrpc_client, normalize_http_url
 from shelfmark.download.activity import STALL_TIMEOUT_SECONDS
-from shelfmark.download.network import get_ssl_verify
+from shelfmark.download.network import NetworkSession, get_session, get_ssl_verify
 
 try:
     import qbittorrentapi as _qbittorrentapi
@@ -313,8 +313,9 @@ def _test_deluge_connection(current_values: dict[str, Any] | None = None) -> dic
     rpc_url = f"{scheme}://{host}:{port}{base_path}/json"
 
     def rpc_call(session: requests.Session, rpc_id: int, method: str, *params: Any) -> Any:
+        """Call one Deluge Web JSON-RPC method and return its result, raising on an RPC error."""
         payload = {"id": rpc_id, "method": method, "params": list(params)}
-        resp = session.post(rpc_url, json=payload, timeout=15, verify=get_ssl_verify(rpc_url))
+        resp = session.post(rpc_url, json=payload, timeout=15)
         resp.raise_for_status()
         data = resp.json()
         if data.get("error"):
@@ -336,7 +337,7 @@ def _test_deluge_connection(current_values: dict[str, Any] | None = None) -> dic
         return rpc_call(session, rpc_id + 1, "daemon.info")
 
     try:
-        session = requests.Session()
+        session = NetworkSession()
 
         if rpc_call(session, 1, "auth.login", password) is not True:
             return {"success": False, "message": "Deluge Web UI authentication failed"}
@@ -465,12 +466,11 @@ def _test_nzbget_connection(current_values: dict[str, Any] | None = None) -> dic
     try:
         rpc_url = f"{url.rstrip('/')}/jsonrpc"
         payload = {"jsonrpc": "2.0", "method": "status", "params": [], "id": 1}
-        response = requests.post(
+        response = get_session().post(
             rpc_url,
             json=payload,
             auth=(username, password),
             timeout=30,
-            verify=get_ssl_verify(rpc_url),
         )
         response.raise_for_status()
         result = response.json()
@@ -516,7 +516,7 @@ def _test_sabnzbd_connection(current_values: dict[str, Any] | None = None) -> di
     try:
         api_url = f"{url.rstrip('/')}/api"
         params = {"apikey": api_key, "mode": "version", "output": "json"}
-        response = requests.get(api_url, params=params, timeout=30, verify=get_ssl_verify(api_url))
+        response = get_session().get(api_url, params=params, timeout=30)
         response.raise_for_status()
         result = response.json()
         version = result.get("version", "unknown")
@@ -815,7 +815,10 @@ def prowlarr_clients_settings() -> list[SettingsField]:
         TextField(
             key="TRANSMISSION_URL",
             label="Transmission URL",
-            description="URL of your Transmission instance (use https:// for TLS)",
+            description=(
+                "URL of your Transmission instance (use https:// for TLS). Without a port, "
+                "https uses 443 and http uses 9091, so add :9091 to an https URL served on 9091"
+            ),
             placeholder="http://transmission:9091",
             show_when={"field": "PROWLARR_TORRENT_CLIENT", "value": "transmission"},
         ),
@@ -1118,6 +1121,23 @@ def prowlarr_clients_settings() -> list[SettingsField]:
             default=STALL_TIMEOUT_DEFAULT_MINUTES,
             min_value=STALL_TIMEOUT_MIN_MINUTES,
             max_value=STALL_TIMEOUT_MAX_MINUTES,
+            show_when={"field": "PROWLARR_TORRENT_CLIENT", "notEmpty": True},
+        ),
+        NumberField(
+            key="STALE_TORRENT_HOURS",
+            label="Remove dead torrents after (hours)",
+            description=(
+                "Remove a torrent Shelfmark added when it is stalled or cannot fetch its "
+                "metadata, has had no activity for this many hours, and no running download "
+                "owns it. Its partial data goes with it. Only torrents Shelfmark itself added "
+                "are ever considered, whatever category they are in; torrents still "
+                "downloading, queued, or finished are never touched. 3 to 72 hours (a value "
+                "outside that is held to it); 0 keeps them. Checked every 15 minutes, "
+                "independent of the Hardcover sync; only qBittorrent is supported."
+            ),
+            default=6,
+            min_value=0,
+            max_value=72,
             show_when={"field": "PROWLARR_TORRENT_CLIENT", "notEmpty": True},
         ),
         # --- Usenet Client Selection ---

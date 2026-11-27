@@ -6,7 +6,6 @@ shared by everything that imports them (``main`` re-exports the names).
 
 from __future__ import annotations
 
-import os
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -14,8 +13,9 @@ from typing import TYPE_CHECKING, Any
 from flask import jsonify, request, session
 
 from shelfmark.core.config import config as app_config
-from shelfmark.core.cwa_user_sync import upsert_cwa_user
+from shelfmark.core.cwa_user_sync import connect_cwa_db, upsert_cwa_user
 from shelfmark.core.logger import setup_logger
+from shelfmark.core.session_auth import stamp_session_nonce
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -46,7 +46,8 @@ def cleanup_old_lockouts() -> None:
             expired_users.append(username)
     for username in expired_users:
         logger.info("Lockout expired for user: %s", username)
-        del failed_login_attempts[username]
+        # A login can clear the entry while this runs, so it may be gone already.
+        failed_login_attempts.pop(username, None)
 
 
 def _get_lockout_until(username: str, *, repair_if_locked: bool = False) -> datetime | None:
@@ -123,8 +124,7 @@ def record_failed_login(username: str, ip_address: str) -> bool:
 
 def clear_failed_logins(username: str) -> None:
     """Clear failed login attempts for a user after successful login."""
-    if username in failed_login_attempts:
-        del failed_login_attempts[username]
+    if failed_login_attempts.pop(username, None) is not None:
         logger.debug("Cleared failed login attempts for user: %s", username)
 
 
@@ -255,29 +255,27 @@ def register_auth_routes(
                         return _failed_login_response(username, ip_address)
 
                     # Authenticate against DB user
-                    if db_user:
-                        if not db_user.get("password_hash") or not check_password(
-                            db_user["password_hash"], password
-                        ):
-                            return _failed_login_response(username, ip_address)
+                    if not db_user.get("password_hash") or not check_password(
+                        db_user["password_hash"], password
+                    ):
+                        return _failed_login_response(username, ip_address)
 
-                        is_admin = db_user["role"] == "admin"
-                        session["user_id"] = username
-                        session["db_user_id"] = db_user["id"]
-                        session["is_admin"] = is_admin
-                        session.permanent = remember_me
-                        clear_failed_logins(username)
-                        logger.info(
-                            "Login successful for user '%s' from IP %s (%s auth, is_admin=%s, remember_me=%s)",
-                            username,
-                            ip_address,
-                            auth_mode,
-                            is_admin,
-                            remember_me,
-                        )
-                        return jsonify({"success": True})
-
-                    return _failed_login_response(username, ip_address)
+                    is_admin = db_user["role"] == "admin"
+                    session["user_id"] = username
+                    session["db_user_id"] = db_user["id"]
+                    session["is_admin"] = is_admin
+                    stamp_session_nonce(session, db_user)
+                    session.permanent = remember_me
+                    clear_failed_logins(username)
+                    logger.info(
+                        "Login successful for user '%s' from IP %s (%s auth, is_admin=%s, remember_me=%s)",
+                        username,
+                        ip_address,
+                        auth_mode,
+                        is_admin,
+                        remember_me,
+                    )
+                    return jsonify({"success": True})
 
                 except operational_errors as e:
                     logger.error_trace(f"Built-in auth error: {e}")
@@ -292,9 +290,7 @@ def register_auth_routes(
                     return jsonify({"error": "Database configuration error"}), 500
 
                 try:
-                    db_path = os.fspath(cwa_db_path)
-                    db_uri = f"file:{db_path}?mode=ro&immutable=1"
-                    conn = sqlite3.connect(db_uri, uri=True)
+                    conn = connect_cwa_db(cwa_db_path)
                     cur = conn.cursor()
                     cur.execute(
                         "SELECT password, role, email FROM user WHERE name = ?", (username,)
@@ -311,7 +307,7 @@ def register_auth_routes(
                     is_admin = (user_role & 1) == 1
                     cwa_email = row[2] or None
 
-                    db_user_id = None
+                    db_user = None
                     user_db = get_user_db()
                     if user_db is not None:
                         role = "admin" if is_admin else "user"
@@ -322,13 +318,13 @@ def register_auth_routes(
                             role=role,
                             context="cwa_login",
                         )
-                        db_user_id = db_user["id"]
 
                     # Successful authentication - create session and clear failed attempts
                     session["user_id"] = username
                     session["is_admin"] = is_admin
-                    if db_user_id is not None:
-                        session["db_user_id"] = db_user_id
+                    if db_user is not None:
+                        session["db_user_id"] = db_user["id"]
+                        stamp_session_nonce(session, db_user)
                     session.permanent = remember_me
                     clear_failed_logins(username)
                     logger.info(

@@ -2,6 +2,7 @@
 
 import json
 import os
+import secrets
 import sqlite3
 import threading
 import time
@@ -41,7 +42,8 @@ CREATE TABLE IF NOT EXISTS users (
     oidc_subject  TEXT UNIQUE,
     auth_source   TEXT NOT NULL DEFAULT 'builtin',
     role          TEXT NOT NULL DEFAULT 'user',
-    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    created_at    TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    session_nonce TEXT
 );
 
 CREATE TABLE IF NOT EXISTS user_settings (
@@ -92,6 +94,7 @@ CREATE TABLE IF NOT EXISTS download_history (
     final_status TEXT NOT NULL,
     status_message TEXT,
     download_path TEXT,
+    download_identity TEXT,
     retry_payload TEXT,
     queued_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
     terminal_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -121,6 +124,13 @@ WHERE dismissed_at IS NOT NULL AND cleared_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_activity_view_state_hidden
 ON activity_view_state (viewer_scope, item_type, item_key)
 WHERE dismissed_at IS NOT NULL;
+
+-- Fork: rejected requests an admin hid from the Rejected view. Separate from
+-- activity_view_state, which is the activity list's own clear/dismiss state.
+CREATE TABLE IF NOT EXISTS rejected_request_hidden (
+    request_id INTEGER PRIMARY KEY REFERENCES download_requests(id) ON DELETE CASCADE,
+    hidden_at TEXT NOT NULL
+);
 """
 
 
@@ -130,6 +140,41 @@ def _require_loaded_user(user: dict[str, Any] | None) -> dict[str, Any]:
         msg = "Failed to load newly created user"
         raise RuntimeError(msg)
     return user
+
+
+def _book_data_with_failed_release(request_row: dict[str, Any]) -> dict[str, Any] | None:
+    """The request's book data with the release it was fulfilled with added to ``failed_releases``.
+
+    None when there is nothing to add: no readable release, or it is already listed.
+    """
+    book_data = request_row.get("book_data")
+    release_data = request_row.get("release_data")
+    if not isinstance(book_data, dict) or not isinstance(release_data, dict):
+        return None
+    source = str(release_data.get("source") or "").strip()
+    source_id = str(release_data.get("source_id") or "").strip()
+    if not source or not source_id:
+        return None
+    tried = book_data.get("failed_releases")
+    tried = list(tried) if isinstance(tried, list) else []
+    if any(
+        isinstance(entry, dict)
+        and entry.get("source") == source
+        and entry.get("source_id") == source_id
+        for entry in tried
+    ):
+        return None
+    return {**book_data, "failed_releases": [*tried, {"source": source, "source_id": source_id}]}
+
+
+def new_session_nonce() -> str:
+    """Return a fresh value for users.session_nonce.
+
+    A session cookie carries the nonce its user had at sign-in, and stops working once the
+    nonce changes. It is random rather than a counter so that a users.db rebuilt from scratch,
+    which hands out the same user ids again, cannot match a cookie from the old database.
+    """
+    return secrets.token_hex(16)
 
 
 def get_users_db_path(config_dir: str | None = None) -> str:
@@ -216,10 +261,12 @@ class UserDB:
             try:
                 conn.executescript(_CREATE_TABLES_SQL)
                 self._migrate_auth_source_column(conn)
+                self._migrate_session_nonce_column(conn)
                 self._migrate_request_delivery_columns(conn)
                 self._migrate_download_history_queued_at(conn)
                 self._migrate_download_history_retry_payload(conn)
                 self._migrate_download_history_downloads(conn)
+                self._migrate_download_history_download_identity(conn)
                 conn.commit()
                 # WAL mode must be changed outside an open transaction.
                 conn.execute("PRAGMA journal_mode=WAL")
@@ -239,6 +286,21 @@ class UserDB:
         # Defensive cleanup for any legacy null/blank values.
         conn.execute(
             "UPDATE users SET auth_source = 'builtin' WHERE auth_source IS NULL OR auth_source = ''"
+        )
+
+    def _migrate_session_nonce_column(self, conn: sqlite3.Connection) -> None:
+        """Ensure users.session_nonce exists and every user has one.
+
+        Rows that had none get a fresh nonce, so session cookies issued before the
+        column existed no longer match and their holders sign in again.
+        """
+        columns = conn.execute("PRAGMA table_info(users)").fetchall()
+        column_names = {str(col["name"]) for col in columns}
+        if "session_nonce" not in column_names:
+            conn.execute("ALTER TABLE users ADD COLUMN session_nonce TEXT")
+        conn.execute(
+            "UPDATE users SET session_nonce = lower(hex(randomblob(16))) "
+            "WHERE session_nonce IS NULL OR session_nonce = ''"
         )
 
     def _migrate_request_delivery_columns(self, conn: sqlite3.Connection) -> None:
@@ -294,6 +356,13 @@ class UserDB:
         if "downloads" not in column_names:
             conn.execute("ALTER TABLE download_history ADD COLUMN downloads INTEGER")
 
+    def _migrate_download_history_download_identity(self, conn: sqlite3.Connection) -> None:
+        """Ensure download_history.download_identity exists for checking local downloads."""
+        columns = conn.execute("PRAGMA table_info(download_history)").fetchall()
+        column_names = {str(col["name"]) for col in columns}
+        if "download_identity" not in column_names:
+            conn.execute("ALTER TABLE download_history ADD COLUMN download_identity TEXT")
+
     def create_user(
         self,
         username: str,
@@ -313,9 +382,10 @@ class UserDB:
             try:
                 cursor = conn.execute(
                     """INSERT INTO users (
-                           username, email, display_name, password_hash, oidc_subject, auth_source, role
+                           username, email, display_name, password_hash, oidc_subject, auth_source,
+                           role, session_nonce
                        )
-                       VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         username,
                         email,
@@ -324,6 +394,7 @@ class UserDB:
                         oidc_subject,
                         auth_source,
                         role,
+                        new_session_nonce(),
                     ),
                 )
                 conn.commit()
@@ -438,6 +509,12 @@ class UserDB:
                     raise ValueError(msg)
                 for column, value in kwargs.items():
                     conn.execute(self._USER_UPDATE_STATEMENTS[column], (value, user_id))
+                if "password_hash" in kwargs:
+                    # A new password ends every session signed in with the old one.
+                    conn.execute(
+                        "UPDATE users SET session_nonce = ? WHERE id = ?",
+                        (new_session_nonce(), user_id),
+                    )
                 conn.commit()
                 self._drop_user_cache()
             finally:
@@ -919,11 +996,22 @@ class UserDB:
         request_id: int,
         *,
         failure_reason: str | None = None,
+        remember_failed_release: bool = False,
+        admin_note: str | None = None,
     ) -> dict[str, Any] | None:
-        """Reopen a failed fulfilled request so admins can re-approve it."""
+        """Reopen a failed fulfilled request so admins can re-approve it.
+
+        With ``remember_failed_release``, the release it was fulfilled with is added to
+        ``book_data["failed_releases"]`` in the same write that reopens it, so a search that
+        picks the request up as soon as it is pending already skips that release. An
+        ``admin_note`` is written in that same write; None leaves the current note alone.
+        """
         normalized_failure_reason = None
         if isinstance(failure_reason, str):
             normalized_failure_reason = failure_reason.strip() or None
+        normalized_admin_note = None
+        if isinstance(admin_note, str):
+            normalized_admin_note = admin_note.strip() or None
 
         with self._lock:
             conn = self._connect()
@@ -951,6 +1039,16 @@ class UserDB:
                 ):
                     return None
 
+                failed_book_data = (
+                    _book_data_with_failed_release(current_request)
+                    if remember_failed_release
+                    else None
+                )
+                book_data_json = (
+                    None
+                    if failed_book_data is None
+                    else self._serialize_json(failed_book_data, "book_data")
+                )
                 conn.execute(
                     """
                     UPDATE download_requests
@@ -958,12 +1056,14 @@ class UserDB:
                         delivery_state = 'none',
                         delivery_updated_at = NULL,
                         release_data = NULL,
+                        book_data = COALESCE(?, book_data),
                         last_failure_reason = ?,
+                        admin_note = COALESCE(?, admin_note),
                         reviewed_by = NULL,
                         reviewed_at = NULL
                     WHERE id = ?
                     """,
-                    (normalized_failure_reason, request_id),
+                    (book_data_json, normalized_failure_reason, normalized_admin_note, request_id),
                 )
                 updated_row = conn.execute(
                     "SELECT * FROM download_requests WHERE id = ?",
@@ -971,6 +1071,52 @@ class UserDB:
                 ).fetchone()
                 conn.commit()
                 return self._parse_request_row(updated_row)
+            finally:
+                conn.close()
+
+    def list_hidden_rejected_request_ids(self) -> list[int]:
+        """Ids of rejected requests hidden from the admin Rejected view."""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                """
+                SELECT h.request_id FROM rejected_request_hidden h
+                JOIN download_requests r ON r.id = h.request_id
+                WHERE r.status = 'rejected'
+                ORDER BY h.request_id
+                """
+            ).fetchall()
+            return [int(row["request_id"]) for row in rows]
+        finally:
+            conn.close()
+
+    def set_rejected_request_hidden(self, request_id: int, *, hidden: bool) -> bool:
+        """Hide or show a rejected request in the Rejected view. False if it is not rejected."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT status FROM download_requests WHERE id = ?",
+                    (request_id,),
+                ).fetchone()
+                if row is None or row["status"] != RequestStatus.REJECTED:
+                    return False
+                if hidden:
+                    conn.execute(
+                        """
+                        INSERT INTO rejected_request_hidden (request_id, hidden_at)
+                        VALUES (?, datetime('now'))
+                        ON CONFLICT(request_id) DO NOTHING
+                        """,
+                        (request_id,),
+                    )
+                else:
+                    conn.execute(
+                        "DELETE FROM rejected_request_hidden WHERE request_id = ?",
+                        (request_id,),
+                    )
+                conn.commit()
+                return True
             finally:
                 conn.close()
 
@@ -1010,6 +1156,10 @@ class UserDB:
                     WHERE id = ? AND status = 'rejected'
                     """,
                     (admin_note, request_id),
+                )
+                conn.execute(
+                    "DELETE FROM rejected_request_hidden WHERE request_id = ?",
+                    (request_id,),
                 )
                 updated_row = conn.execute(
                     "SELECT * FROM download_requests WHERE id = ?",
