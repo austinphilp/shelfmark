@@ -9,8 +9,10 @@ its inner per-source search to :func:`search_source_releases`.
 from __future__ import annotations
 
 import sqlite3
-from typing import TYPE_CHECKING
+from dataclasses import asdict
+from typing import TYPE_CHECKING, Any
 
+from shelfmark.core import search_deadline
 from shelfmark.core.logger import setup_logger
 from shelfmark.core.search_plan import build_release_search_plan
 
@@ -91,3 +93,64 @@ def search_source_releases(
         return None, [], f"{source_name}: {exc!s}"
     else:
         return source, releases, None
+
+
+def search_releases_across_sources(
+    source_names: list[str],
+    search_book: BookMetadata,
+    **search_kwargs: Any,
+) -> tuple[dict[str, ReleaseSource], list[Release], list[str]]:
+    """Search several sources in order under one shared wall-clock budget.
+
+    Returns ``(source_instances, releases, errors)``. Sources not reached before the
+    budget runs out are reported as errors instead of searched. ``search_kwargs`` are
+    passed to :func:`search_source_releases` for every source.
+
+    The budget exists because release search is synchronous and the bypass path it can
+    reach used to take minutes per URL; a stuck search outlived every reverse proxy and
+    surfaced as a 504 that blamed the proxy. Sharing one budget across sources keeps a
+    stuck first source from spending the whole request. See issue #1276.
+    """
+    from shelfmark.download import warmup
+
+    source_instances: dict[str, ReleaseSource] = {}
+    releases: list[Release] = []
+    errors: list[str] = []
+
+    # A real search is under way, so a warm-up still sitting on its start-up delay
+    # should stand down rather than queue its throwaway solve in front of this one.
+    warmup.note_user_search()
+
+    with search_deadline.search_deadline():
+        for source_name in source_names:
+            if search_deadline.expired():
+                logger.warning("Release search budget spent; %s not searched", source_name)
+                errors.append(f"{source_name}: {search_deadline.deadline_message()}")
+                continue
+
+            source, source_releases, error = search_source_releases(
+                source_name, search_book, **search_kwargs
+            )
+            if source is not None:
+                source_instances[source_name] = source
+                releases.extend(source_releases)
+            if error is not None:
+                errors.append(error)
+
+    return source_instances, releases, errors
+
+
+def serialize_release(release: Release) -> dict[str, Any]:
+    """Serialize a release for API clients, normalizing preview URLs."""
+    from shelfmark.core.utils import transform_cover_url
+
+    result = asdict(release)
+    extra = result.get("extra")
+    if isinstance(extra, dict):
+        preview = extra.get("preview")
+        if isinstance(preview, str) and preview:
+            extra = dict(extra)
+            extra["preview"] = transform_cover_url(preview, release.source_id)
+            result["extra"] = extra
+
+    return result

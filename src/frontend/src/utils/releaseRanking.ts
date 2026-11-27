@@ -83,6 +83,8 @@ function compareRankedReleases(a: RankedRelease, b: RankedRelease): number {
   return a.release.title.localeCompare(b.release.title);
 }
 
+// KEEP IN SYNC: shelfmark/core/quick_get.py ports this for the MCP quick_get tool.
+// Change the ordering or payload fields in both copies.
 /** Select the best eligible release by format preference, then torrent seed ratio. */
 export function selectBestRelease(
   releases: Release[],

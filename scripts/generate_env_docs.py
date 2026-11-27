@@ -191,6 +191,12 @@ def _generate_bootstrap_env_docs() -> list[str]:
             "default": "unset",
         },
         {
+            "name": "SHELFMARK_MCP_TOKEN",
+            "description": "Optional bearer token for the MCP endpoint at `/mcp` (tools: search, quick_get). Requests must send 'Authorization: Bearer <token>' and act as the first admin. Unset = endpoint off.",
+            "type": "string",
+            "default": "unset",
+        },
+        {
             "name": "OIDC_AUTO_REDIRECT",
             "description": "Automatically redirect to the OIDC provider instead of showing the login page.",
             "type": "boolean",

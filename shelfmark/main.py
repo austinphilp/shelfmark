@@ -20,6 +20,7 @@ from werkzeug.middleware.proxy_fix import ProxyFix
 from werkzeug.security import check_password_hash
 from werkzeug.wrappers import Response
 
+from shelfmark.api.mcp import MCP_PATH, register_mcp_routes
 from shelfmark.api.websocket import ws_manager
 from shelfmark.config.env import (
     BUILD_VERSION,
@@ -63,6 +64,7 @@ from shelfmark.core.notifications import (
     notify_user,
 )
 from shelfmark.core.prefix_middleware import PrefixMiddleware
+from shelfmark.core.quick_get import Requester
 from shelfmark.core.release_inspect_routes import register_release_inspect_routes
 from shelfmark.core.request_helpers import (
     coerce_bool,
@@ -97,7 +99,6 @@ from shelfmark.download import orchestrator as backend
 from shelfmark.download import warmup
 from shelfmark.release_sources import (
     BrowseRecord,
-    Release,
     SourceUnavailableError,
     get_source_display_name,
 )
@@ -107,6 +108,7 @@ if TYPE_CHECKING:
 
 logger = setup_logger(__name__)
 FLASK_SECRET_KEY_MIN_BYTES = 32
+_MISSING = object()
 _OPERATIONAL_ERRORS = (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error)
 _IMPORT_OPERATIONAL_ERRORS = (ImportError, *_OPERATIONAL_ERRORS)
 
@@ -815,8 +817,9 @@ def proxy_auth_middleware() -> Response | tuple[Response, int] | None:
     if g.get("api_key_auth"):
         return None
 
-    # Skip for public endpoints that don't need auth
-    if request.path == "/api/health":
+    # Skip for public endpoints that don't need auth, and for /mcp, which checks its
+    # own bearer token and always acts as the first admin rather than the proxy user.
+    if request.path in ("/api/health", MCP_PATH):
         return None
 
     def get_proxy_header(header_name: str) -> str | None:
@@ -1166,25 +1169,18 @@ def _serialize_browse_record(record: BrowseRecord) -> dict:
     return result
 
 
-def _serialize_release(release: Release) -> dict:
-    """Serialize a release for the frontend, normalizing preview URLs."""
-    from dataclasses import asdict
-
-    from shelfmark.core.utils import transform_cover_url
-
-    result = asdict(release)
-    extra = result.get("extra")
-    if isinstance(extra, dict):
-        preview = extra.get("preview")
-        if isinstance(preview, str) and preview:
-            extra = dict(extra)
-            extra["preview"] = transform_cover_url(preview, release.source_id)
-            result["extra"] = extra
-
-    return result
-
-
 register_release_inspect_routes(app, login_required)
+
+
+def _mcp_requester() -> Requester:
+    """MCP requests act as the first admin, the same identity the static API key uses."""
+    admin = user_db.get_first_admin() if user_db is not None else None
+    if admin is None:
+        return Requester(user_id=None, username="api")
+    return Requester(user_id=admin["id"], username=admin["username"])
+
+
+register_mcp_routes(app, _mcp_requester)
 
 
 @app.route("/api/releases/download", methods=["POST"])
@@ -3095,7 +3091,10 @@ def api_releases() -> Response | tuple[Response, int]:
     try:
         from dataclasses import asdict
 
-        from shelfmark.core.release_search import search_source_releases
+        from shelfmark.core.release_search import (
+            search_releases_across_sources,
+            serialize_release,
+        )
         from shelfmark.metadata_providers import (
             BookMetadata,
             get_provider,
@@ -3110,22 +3109,6 @@ def api_releases() -> Response | tuple[Response, int]:
             serialize_column_config,
             source_results_are_releases,
         )
-
-        def _search_source_releases(
-            source_name: str, search_book: BookMetadata
-        ) -> tuple[Any | None, list[Any], str | None]:
-            """Search one source and return any error message instead of raising."""
-            return search_source_releases(
-                source_name,
-                search_book,
-                languages=(browse_filters.lang if source_query_filters is not None else languages),
-                manual_query=(query_text if source_query_filters is not None else manual_query),
-                indexers=indexers,
-                expand_search=expand_search,
-                content_type=content_type,
-                source_filters=source_query_filters,
-                user_id=db_user_id,
-            )
 
         provider = request.args.get("provider", "").strip()
         book_id = request.args.get("book_id", "").strip()
@@ -3236,39 +3219,20 @@ def api_releases() -> Response | tuple[Response, int]:
             # Search only enabled sources
             sources_to_search = [src["name"] for src in list_available_sources() if src["enabled"]]
 
-        # Search each source for releases.
-        #
-        # Under a wall-clock budget: this endpoint is synchronous, and the bypass path it
-        # can reach used to be allowed minutes per URL with nothing bounding the request
-        # as a whole. A search that ran into an unsolvable protection challenge therefore
-        # outlived every reverse proxy in front of it and surfaced to the user as
-        # "Server unavailable (504)" - a gateway timeout that blames their proxy for a
-        # challenge failure. The budget is shared across sources, so a stuck first source
-        # cannot spend the whole request on its own. See issue #1276.
-        all_releases = []
-        errors = []
-        source_instances = {}  # Keep source instances for column config
-
-        # A real search is under way, so a warm-up still sitting on its start-up delay
-        # should stand down rather than queue its throwaway solve in front of this one.
-        warmup.note_user_search()
-
-        with search_deadline.search_deadline():
-            for source_name in sources_to_search:
-                if search_deadline.expired():
-                    logger.warning("Release search budget spent; %s not searched", source_name)
-                    errors.append(f"{source_name}: {search_deadline.deadline_message()}")
-                    continue
-
-                source, releases, error = _search_source_releases(source_name, book)
-                if source is not None:
-                    source_instances[source_name] = source
-                    all_releases.extend(releases)
-                if error is not None:
-                    errors.append(error)
+        source_instances, all_releases, errors = search_releases_across_sources(
+            sources_to_search,
+            book,
+            languages=(browse_filters.lang if source_query_filters is not None else languages),
+            manual_query=(query_text if source_query_filters is not None else manual_query),
+            indexers=indexers,
+            expand_search=expand_search,
+            content_type=content_type,
+            source_filters=source_query_filters,
+            user_id=db_user_id,
+        )
 
         # Convert Release objects to dicts
-        releases_data = [_serialize_release(release) for release in all_releases]
+        releases_data = [serialize_release(release) for release in all_releases]
 
         # Get column config from the first source searched
         # Reuse the same instance to get any dynamic data (e.g., online_servers for IRC)
@@ -3299,11 +3263,15 @@ def api_releases() -> Response | tuple[Response, int]:
 
         search_info = {}
         for source_name, source_instance in source_instances.items():
-            info: dict[str, str | int | None] = {}
-            if hasattr(source_instance, "last_search_type") and source_instance.last_search_type:
-                info["search_type"] = source_instance.last_search_type
-            if hasattr(source_instance, "total_results"):
-                info["total_results"] = source_instance.total_results
+            info: dict[str, object] = {}
+            # Optional attributes only some sources set after a search.
+            search_type = getattr(source_instance, "last_search_type", None)
+            if search_type:
+                info["search_type"] = search_type
+            # Keep an explicit None: the key's presence is part of the response shape.
+            total_results = getattr(source_instance, "total_results", _MISSING)
+            if total_results is not _MISSING:
+                info["total_results"] = total_results
             if info:
                 search_info[source_name] = info
 

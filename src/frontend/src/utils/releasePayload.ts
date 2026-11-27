@@ -26,6 +26,8 @@ const releaseDownloads = (book: Book, release: Release): number => {
 };
 
 /** Build the body for /api/releases/download (and /api/releases/inspect). */
+// KEEP IN SYNC: shelfmark/core/quick_get.py ports this for the MCP quick_get tool.
+// Change the ordering or payload fields in both copies.
 export function buildReleaseDownloadPayload(
   book: Book,
   release: Release,
