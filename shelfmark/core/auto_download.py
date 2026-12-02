@@ -495,10 +495,18 @@ def release_names_book(
 
     Only the identity rules: author, title, not another work, not a derivative, not a
     bundle, not an unwanted language. Format and seeders are left to the caller, so a
-    one-click Get can keep ranking by the user's own format preferences.
+    one-click Get can keep ranking by the user's own format preferences. Unlike
+    ``strict_match``, any of the book's authors may be the one the release names, so
+    a co-written book listed under its second author still counts.
     """
+    authors = [name for name in dict.fromkeys([book.search_author, *(book.authors or [])]) if name]
+    author_ok = (
+        any(_author_match(replace(book, search_author=name), release) for name in authors)
+        if authors
+        else _author_match(book, release)
+    )
     return (
-        _author_match(book, release)
+        author_ok
         and _title_match(book, release.title or "")
         and not _names_other_work(book, release.title)
         and not _names_derivative(book, release.title)

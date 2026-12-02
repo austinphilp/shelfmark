@@ -291,6 +291,22 @@ class TestQuickGet:
             quick_get.quick_get("hardcover:42", "audiobook", REQUESTER)
         assert len(wired_get.queued) == 1
 
+    def test_a_co_written_book_may_be_listed_under_any_author(self, wired_get):
+        wired_get.book = _book(
+            title="Good Omens", authors=["Neil Gaiman", "Terry Pratchett"], series_name=None
+        )
+        wired_get.releases = [
+            Release(
+                source="prowlarr",
+                source_id="omens",
+                title="Good Omens",
+                format="m4b",
+                extra={"author": "Terry Pratchett"},
+            )
+        ]
+
+        assert quick_get.quick_get("hardcover:42", "audiobook", REQUESTER).format == "m4b"
+
     def test_surfaces_queue_failures(self, wired_get):
         wired_get.queue_result = (False, "Already in queue")
 

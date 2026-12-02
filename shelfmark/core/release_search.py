@@ -181,10 +181,13 @@ def serialize_releases_for_book(
     from shelfmark.core.auto_download import release_names_book, wanted_languages
 
     languages = wanted_languages(user_id)
-    return [
-        {
-            **serialize_release(release),
-            "book_match": release_names_book(release, book, languages=languages),
-        }
-        for release in releases
-    ]
+
+    def _matches(release: Release) -> bool:
+        # The flag only feeds Get; a matcher failure must not cost the modal its list.
+        try:
+            return release_names_book(release, book, languages=languages)
+        except Exception:  # noqa: BLE001
+            logger.warning("Could not match release %s to the book", release.source_id)
+            return False
+
+    return [{**serialize_release(release), "book_match": _matches(release)} for release in releases]

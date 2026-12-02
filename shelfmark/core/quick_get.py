@@ -159,8 +159,10 @@ def quick_get(book_id: str, content_type: ContentType, requester: Requester) -> 
         if serialized and not any(release.get("book_match") is True for release in serialized):
             msg = (
                 f"No {content_type} release matches {book.title!r} by {_author_text(book)}; "
-                f"{len(serialized)} release(s) by other authors or of other works were skipped"
+                f"skipped {len(serialized)} release(s) of other books, authors or languages"
             )
+            if errors:
+                msg += f" ({errors[0]})"
         else:
             msg = errors[0] if errors else f"No eligible {content_type} releases found"
         raise QuickGetError(msg)
