@@ -104,3 +104,14 @@ def test_empty_source_is_never_matched(tmp_path):
     dest = _write(tmp_path / "dest.txt", b"")
 
     assert atomic_copy(source, dest) == tmp_path / "dest_1.txt"
+
+
+def test_move_into_delete_denied_dir_onto_itself_keeps_the_file(tmp_path, monkeypatch):
+    # The copy+unlink fallback must not unlink a source that atomic_copy reused in place.
+    import shelfmark.download.fs as fs
+
+    path = _write(tmp_path / "Book.m4b", b"audio")
+    monkeypatch.setattr(fs, "is_delete_denied", lambda _parent: True)
+
+    assert atomic_move(path, path) == path
+    assert path.read_bytes() == b"audio"

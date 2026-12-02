@@ -556,7 +556,10 @@ def _move_via_copy(source_path: Path, dest_path: Path, max_attempts: int) -> Pat
     own and can delete), so only the destination-side semantics change.
     """
     final_path = atomic_copy(source_path, dest_path, max_attempts=max_attempts)
-    _discard_path(source_path)
+    # atomic_copy reuses an identical file in place; when that is the source itself,
+    # deleting the "source" would delete the only copy.
+    if not _is_same_path(source_path, final_path):
+        _discard_path(source_path)
     return final_path
 
 
