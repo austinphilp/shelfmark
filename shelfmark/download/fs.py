@@ -543,10 +543,20 @@ def _reuse_identical(source_path: Path, candidate: Path, action: str) -> bool:
 
 
 def _is_same_path(a: Path, b: Path) -> bool:
+    """Return True when unlinking `a` would remove the only name of the file at `b`.
+
+    Covers a literal same path, a symlinked parent, and a case-insensitive share where
+    `Book.m4b` and `book.m4b` are one entry. A second hard link is not the same path:
+    removing the source then leaves the data reachable at `b`.
+    """
     try:
-        return run_blocking_io(a.resolve) == run_blocking_io(b.resolve)
+        if run_blocking_io(a.resolve) == run_blocking_io(b.resolve):
+            return True
+        a_stat = run_blocking_io(a.stat)
+        b_stat = run_blocking_io(b.stat)
     except OSError:
         return os.path.normpath(str(a)) == os.path.normpath(str(b))
+    return (a_stat.st_dev, a_stat.st_ino) == (b_stat.st_dev, b_stat.st_ino) and a_stat.st_nlink <= 1
 
 
 def _move_via_copy(source_path: Path, dest_path: Path, max_attempts: int) -> Path:

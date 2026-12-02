@@ -115,3 +115,26 @@ def test_move_into_delete_denied_dir_onto_itself_keeps_the_file(tmp_path, monkey
 
     assert atomic_move(path, path) == path
     assert path.read_bytes() == b"audio"
+
+
+def test_move_never_unlinks_a_source_that_is_the_only_name_of_the_result(tmp_path, monkeypatch):
+    # On a case-insensitive share `book.m4b` and `Book.m4b` are one entry, yet resolve()
+    # keeps them distinct. Simulate that: both names resolve apart but stat to one inode.
+    import shelfmark.download.fs as fs
+
+    real = _write(tmp_path / "book.m4b", b"audio")
+    alias = tmp_path / "Book.m4b"
+    original_stat = Path.stat
+    original_exists = Path.exists
+    original_lstat = Path.lstat
+
+    monkeypatch.setattr(
+        Path, "stat", lambda self, **kw: original_stat(real if self == alias else self, **kw)
+    )
+    monkeypatch.setattr(Path, "lstat", lambda self: original_lstat(real if self == alias else self))
+    monkeypatch.setattr(
+        Path, "exists", lambda self, **kw: True if self == alias else original_exists(self, **kw)
+    )
+
+    assert fs.atomic_move(real, alias) == alias
+    assert real.read_bytes() == b"audio"
