@@ -29,7 +29,13 @@ REQUESTER = Requester(user_id=1, username="admin")
 
 
 def _release(**overrides: object) -> dict:
-    return {"source": "prowlarr", "source_id": "release", "title": "Book", **overrides}
+    return {
+        "source": "prowlarr",
+        "source_id": "release",
+        "title": "Book",
+        "book_match": True,
+        **overrides,
+    }
 
 
 class TestSelectBestReleaseMirrorsFrontend:
@@ -83,6 +89,16 @@ class TestSelectBestReleaseInputs:
         pdf = _release(source_id="pdf", format="pdf", seeders=100, leechers=1)
 
         assert select_best_release([pdf, pack], PREFERENCES) is pack
+
+    def test_skips_releases_not_marked_as_this_book(self):
+        # Ranking ignores title and author, so only the book_match gate keeps a
+        # well-seeded same-titled book by someone else from winning.
+        other_author = _release(source_id="other", format="epub", book_match=False, seeders=99)
+        unmarked = {"source": "prowlarr", "source_id": "unmarked", "title": "Book"}
+        wanted = _release(source_id="wanted", format="pdf", seeders=1, leechers=5)
+
+        assert select_best_release([other_author, unmarked, wanted], PREFERENCES) is wanted
+        assert select_best_release([other_author, unmarked], PREFERENCES) is None
 
     def test_empty_preferences_accept_every_release(self):
         # /api/config falls back to [] when the setting is missing; Get still picks something.
@@ -157,11 +173,17 @@ def wired_get(monkeypatch):
     state = SimpleNamespace(
         book=_book(),
         releases=[
-            Release(source="prowlarr", source_id="mp3", title="mp3 rip", format="mp3"),
+            Release(
+                source="prowlarr",
+                source_id="mp3",
+                title="A Fire Upon the Deep - Vernor Vinge (mp3)",
+                format="mp3",
+            ),
             Release(
                 source="prowlarr",
                 source_id="m4b",
-                title="m4b rip",
+                title="A Fire Upon the Deep",
+                extra={"author": "Vernor Vinge"},
                 format="m4b",
                 size="900 MB",
                 seeders=3,
@@ -204,7 +226,7 @@ class TestQuickGet:
     def test_queues_the_best_release_as_the_requester(self, wired_get):
         result = quick_get.quick_get("hardcover:42", "audiobook", REQUESTER)
 
-        assert result.release_title == "m4b rip"
+        assert result.release_title == "A Fire Upon the Deep"
         assert result.format == "m4b"
         payload, identity = wired_get.queued[0]
         assert payload["source_id"] == "m4b"
@@ -226,6 +248,48 @@ class TestQuickGet:
 
         with pytest.raises(QuickGetError, match="No eligible audiobook releases found"):
             quick_get.quick_get("hardcover:42", "audiobook", REQUESTER)
+
+    def test_never_queues_a_same_titled_book_by_another_author(self, wired_get):
+        # The Entangled incident: Hardcover's "Entangled" by Rebecca Quinn, while the
+        # title-only search returned Graham Hancock's "Entangled", better seeded and the
+        # only release in a preferred format.
+        wired_get.book = _book(title="Entangled", authors=["Rebecca Quinn"], series_name=None)
+        hancock = Release(
+            source="prowlarr",
+            source_id="hancock",
+            title="Entangled",
+            format="m4b",
+            seeders=19,
+            leechers=0,
+            extra={"author": "Graham Hancock"},
+        )
+        radin = Release(
+            source="prowlarr",
+            source_id="radin",
+            title="Entangled Minds: Extrasensory Experiences in a Quantum Reality",
+            format="m4b",
+            seeders=25,
+            leechers=0,
+            extra={"author": "Dean Radin"},
+        )
+        quinn = Release(
+            source="prowlarr",
+            source_id="quinn",
+            title="Entangled",
+            format="mp3",
+            seeders=2,
+            leechers=4,
+            extra={"author": "Rebecca Quinn"},
+        )
+        wired_get.releases = [hancock, radin, quinn]
+
+        assert quick_get.quick_get("hardcover:42", "audiobook", REQUESTER).format == "mp3"
+        assert wired_get.queued[0][0]["source_id"] == "quinn"
+
+        wired_get.releases = [hancock, radin]
+        with pytest.raises(QuickGetError, match="No audiobook release matches 'Entangled'"):
+            quick_get.quick_get("hardcover:42", "audiobook", REQUESTER)
+        assert len(wired_get.queued) == 1
 
     def test_surfaces_queue_failures(self, wired_get):
         wired_get.queue_result = (False, "Already in queue")

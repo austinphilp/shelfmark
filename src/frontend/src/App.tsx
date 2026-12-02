@@ -1623,7 +1623,11 @@ function App() {
         : (releaseConfig?.best_release_formats_ebook ?? []);
     const bestRelease = selectBestRelease(allowedReleases, preferences);
     if (!bestRelease) {
-      const detail = response.errors?.[0];
+      const noneMatch =
+        allowedReleases.length > 0 && !allowedReleases.some((release) => release.book_match);
+      const detail = noneMatch
+        ? `No ${releaseContentType} release matches this book's title and author. Use Browse to choose one.`
+        : response.errors?.[0];
       showToast(detail || `No eligible ${releaseContentType} releases found`, 'error');
     }
     return bestRelease;

@@ -626,7 +626,7 @@ def register_release_routes(
 
             from shelfmark.core.release_search import (
                 search_releases_across_sources,
-                serialize_release,
+                serialize_releases_for_book,
             )
             from shelfmark.metadata_providers import (
                 BookMetadata,
@@ -794,7 +794,7 @@ def register_release_routes(
             )
 
             # Convert Release objects to dicts
-            releases_data = [serialize_release(release) for release in all_releases]
+            releases_data = serialize_releases_for_book(all_releases, book, user_id=db_user_id)
 
             # Get column config from the first source searched
             # Reuse the same instance to get any dynamic data (e.g., online_servers for IRC)

@@ -85,7 +85,13 @@ function compareRankedReleases(a: RankedRelease, b: RankedRelease): number {
 
 // KEEP IN SYNC: shelfmark/core/quick_get.py ports this for the MCP quick_get tool.
 // Change the ordering or payload fields in both copies.
-/** Select the best eligible release by format preference, then torrent seed ratio. */
+/**
+ * Select the best eligible release by format preference, then torrent seed ratio.
+ *
+ * Only releases the server marked `book_match` are eligible: the ranking never looks at
+ * the title or author, so without that gate the best-seeded release of a same-titled
+ * book by someone else would win.
+ */
 export function selectBestRelease(
   releases: Release[],
   preferences: FormatPreference[],
@@ -97,6 +103,7 @@ export function selectBestRelease(
   const fallbackRank = preferences.length;
 
   const ranked = releases
+    .filter((release) => release.book_match === true)
     .map((release) => rankRelease(release, enabledRanks, configuredFormats, fallbackRank))
     .filter((candidate): candidate is RankedRelease => candidate !== null)
     .toSorted(compareRankedReleases);

@@ -165,3 +165,26 @@ def serialize_release(release: Release) -> dict[str, Any]:
             result["extra"] = extra
 
     return result
+
+
+def serialize_releases_for_book(
+    releases: list[Release], book: BookMetadata, *, user_id: int | None
+) -> list[dict[str, Any]]:
+    """Serialize a book's releases, marking each with ``book_match``.
+
+    ``book_match`` is True only for a release that names this book by its author
+    (``auto_download.release_names_book``). Get, in the web UI and in ``quick_get``,
+    picks only among those, so a release that merely shares the title is never
+    queued on its own: Release searches are title-only (#1293), so a list for
+    "Entangled" by one author carries other authors' "Entangled" too.
+    """
+    from shelfmark.core.auto_download import release_names_book, wanted_languages
+
+    languages = wanted_languages(user_id)
+    return [
+        {
+            **serialize_release(release),
+            "book_match": release_names_book(release, book, languages=languages),
+        }
+        for release in releases
+    ]

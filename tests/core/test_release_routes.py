@@ -428,6 +428,37 @@ class TestReleaseListing:
         assert [r["source_id"] for r in body["releases"]] == ["r1"]
         assert body["errors"] == ["prowlarr: down"]
 
+    def test_each_release_says_whether_it_is_this_book_by_this_author(self, client, main_module):
+        # The web UI's Get picks only among book_match releases. The search is title-only,
+        # so another author's "Dune" comes back too and must not be marked.
+        from shelfmark.release_sources import Release
+
+        herbert = Release(
+            source="direct_download",
+            source_id="herbert",
+            title="Dune",
+            format="epub",
+            extra={"author": "Frank Herbert"},
+        )
+        other = Release(
+            source="direct_download",
+            source_id="other",
+            title="Dune",
+            format="epub",
+            extra={"author": "Someone Else"},
+        )
+        with patch(
+            "shelfmark.core.release_search.search_source_releases",
+            return_value=(_Source(), [herbert, other], None),
+        ):
+            resp = _list_releases(
+                client, main_module, {"provider": "hardcover", "book_id": "42"}, book=_book()
+            )
+
+        assert resp.status_code == 200
+        marks = {r["source_id"]: r["book_match"] for r in resp.get_json()["releases"]}
+        assert marks == {"herbert": True, "other": False}
+
     def test_an_unavailable_source_returns_503(self, client, main_module):
         with patch(
             "shelfmark.core.release_search.search_source_releases",

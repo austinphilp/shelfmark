@@ -19,7 +19,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from shelfmark.core.config import config as app_config
 from shelfmark.core.logger import setup_logger
-from shelfmark.core.release_search import search_releases_across_sources, serialize_release
+from shelfmark.core.release_search import (
+    search_releases_across_sources,
+    serialize_releases_for_book,
+)
 from shelfmark.core.utils import transform_cover_url
 
 if TYPE_CHECKING:
@@ -150,9 +153,16 @@ def quick_get(book_id: str, content_type: ContentType, requester: Requester) -> 
     preferences = app_config.get(
         _FORMAT_PREFERENCE_KEYS[content_type], [], user_id=requester.user_id
     )
-    best = select_best_release([serialize_release(release) for release in releases], preferences)
+    serialized = serialize_releases_for_book(releases, book, user_id=requester.user_id)
+    best = select_best_release(serialized, preferences)
     if best is None:
-        msg = errors[0] if errors else f"No eligible {content_type} releases found"
+        if serialized and not any(release.get("book_match") is True for release in serialized):
+            msg = (
+                f"No {content_type} release matches {book.title!r} by {_author_text(book)}; "
+                f"{len(serialized)} release(s) by other authors or of other works were skipped"
+            )
+        else:
+            msg = errors[0] if errors else f"No eligible {content_type} releases found"
         raise QuickGetError(msg)
 
     payload = build_release_download_payload(book, best, content_type)
@@ -237,6 +247,10 @@ def select_best_release(
 ) -> dict[str, Any] | None:
     """Select the best eligible release by format preference, then torrent seed ratio.
 
+    Only releases with ``book_match`` set to True are eligible (see
+    ``serialize_releases_for_book``): ranking never looks at the title or author, so
+    without that gate the best-seeded release of a same-titled book would win.
+
     Order: preferred format rank, higher seed ratio, more seeders, then source,
     source_id and title as a deterministic fallback. Formats missing from the
     preference list rank after every configured format; disabled formats are skipped.
@@ -260,6 +274,8 @@ def select_best_release(
     best: dict[str, Any] | None = None
     best_key: tuple[Any, ...] | None = None
     for release in releases:
+        if release.get("book_match") is not True:
+            continue
         rank = _format_rank(release, enabled_ranks, configured, fallback_rank)
         if rank is None:
             continue

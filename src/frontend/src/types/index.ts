@@ -492,6 +492,9 @@ export interface Release {
   peers?: string; // For torrents: "seeders/leechers" display string
   content_type?: string; // "ebook", "audiobook", or "book"
   extra?: Record<string, unknown>; // Source-specific metadata
+  // /api/releases: true when the release names the searched book by its author.
+  // Get only ever picks such a release; a title-only search also returns other books.
+  book_match?: boolean;
 }
 
 // Search info returned by release sources

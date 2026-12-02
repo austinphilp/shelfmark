@@ -13,6 +13,7 @@ const release = (overrides: Partial<Release>): Release => ({
   source: 'prowlarr',
   source_id: 'release',
   title: 'Book',
+  book_match: true,
   ...overrides,
 });
 
@@ -68,6 +69,22 @@ describe('selectBestRelease', () => {
 
     expect(selectBestRelease([disabled, other], configured)).toBe(other);
     expect(selectBestRelease([disabled], configured)).toBeNull();
+  });
+
+  it('skips releases the server did not mark as this book', () => {
+    // Ranking ignores title and author; only book_match keeps a well-seeded book of the
+    // same title by another author from winning.
+    const otherAuthor = release({
+      source_id: 'other',
+      format: 'epub',
+      seeders: 99,
+      book_match: false,
+    });
+    const unmarked = release({ source_id: 'unmarked', format: 'epub', book_match: undefined });
+    const wanted = release({ source_id: 'wanted', format: 'pdf', seeders: 1, leechers: 5 });
+
+    expect(selectBestRelease([otherAuthor, unmarked, wanted], preferences)).toBe(wanted);
+    expect(selectBestRelease([otherAuthor, unmarked], preferences)).toBeNull();
   });
 
   it('uses a deterministic source and source-id fallback', () => {

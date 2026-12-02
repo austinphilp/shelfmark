@@ -488,6 +488,31 @@ def _matches_besides_author(
     )
 
 
+def release_names_book(
+    release: Release, book: BookMetadata, *, languages: list[str] | None = None
+) -> bool:
+    """True when the release is this book by this author, judged as ``strict_match`` does.
+
+    Only the identity rules: author, title, not another work, not a derivative, not a
+    bundle, not an unwanted language. Format and seeders are left to the caller, so a
+    one-click Get can keep ranking by the user's own format preferences.
+    """
+    return (
+        _author_match(book, release)
+        and _title_match(book, release.title or "")
+        and not _names_other_work(book, release.title)
+        and not _names_derivative(book, release.title)
+        and not is_bundle_title(release.title, book.search_title or book.title)
+        and not _listing_is_bundle(release, book)
+        and _language_ok(release, languages)
+    )
+
+
+def wanted_languages(user_id: int | None) -> list[str] | None:
+    """The requester's default book languages as ISO codes; None means every language."""
+    return _wanted_languages(user_id)
+
+
 # Detail pages read per request to find the author of releases whose listing names none.
 MAX_AUTHOR_LOOKUPS = 3
 
