@@ -624,10 +624,7 @@ def register_release_routes(
         try:
             from dataclasses import asdict
 
-            from shelfmark.core.release_search import (
-                search_releases_across_sources,
-                serialize_releases_for_book,
-            )
+            from shelfmark.core.release_search import search_releases_for_book
             from shelfmark.metadata_providers import (
                 BookMetadata,
                 get_provider,
@@ -780,7 +777,9 @@ def register_release_routes(
                         book.search_title = title_param
                     book.title = title_param
 
-            source_instances, all_releases, errors = search_releases_across_sources(
+            # Searches by title and author too when the title alone finds no release
+            # that names this book, so one-click Get has something to pick.
+            found = search_releases_for_book(
                 sources_to_search,
                 book,
                 languages=(browse_filters.lang if source_query_filters is not None else languages),
@@ -793,8 +792,7 @@ def register_release_routes(
                 include_error_detail=resolve_status_scope(require_authenticated=False)[0],
             )
 
-            # Convert Release objects to dicts
-            releases_data = serialize_releases_for_book(all_releases, book, user_id=db_user_id)
+            source_instances, releases_data, errors = found.sources, found.releases, found.errors
 
             # Get column config from the first source searched
             # Reuse the same instance to get any dynamic data (e.g., online_servers for IRC)

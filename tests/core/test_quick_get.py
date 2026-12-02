@@ -307,6 +307,37 @@ class TestQuickGet:
 
         assert quick_get.quick_get("hardcover:42", "audiobook", REQUESTER).format == "m4b"
 
+    def test_finds_by_title_and_author_what_the_title_search_missed(self, wired_get, monkeypatch):
+        # MAM returned Rebecca Quinn's "Entangled" only for "Entangled Rebecca Quinn".
+        wired_get.book = _book(title="Entangled", authors=["Rebecca Quinn"], series_name=None)
+        hancock = Release(
+            source="prowlarr",
+            source_id="hancock",
+            title="Entangled",
+            format="m4b",
+            extra={"author": "Graham Hancock"},
+        )
+        quinn = Release(
+            source="prowlarr",
+            source_id="quinn",
+            title="Entangled",
+            format="mp3",
+            extra={"author": "Rebecca Quinn"},
+        )
+
+        class _ByQuery:
+            def search(self, book, plan, *, expand_search=False, content_type="ebook"):
+                return (
+                    [hancock, quinn]
+                    if plan.manual_query == "Entangled Rebecca Quinn"
+                    else [hancock]
+                )
+
+        monkeypatch.setattr("shelfmark.release_sources.get_source", lambda name: _ByQuery())
+
+        assert quick_get.quick_get("hardcover:42", "audiobook", REQUESTER).format == "mp3"
+        assert wired_get.queued[0][0]["source_id"] == "quinn"
+
     def test_an_unreadable_co_author_does_not_let_any_author_match(self, wired_get):
         # A name with no usable surname is skipped rather than treated as "no author".
         wired_get.book = _book(
@@ -335,8 +366,7 @@ class TestQuickGet:
             extra={"author": "Graham Hancock"},
         )
         monkeypatch.setattr(
-            quick_get,
-            "search_releases_across_sources",
+            "shelfmark.core.release_search.search_releases_across_sources",
             lambda *a, **kw: ({}, [hancock], ["irc: offline"]),
         )
 

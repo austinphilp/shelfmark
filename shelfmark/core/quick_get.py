@@ -19,10 +19,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from shelfmark.core.config import config as app_config
 from shelfmark.core.logger import setup_logger
-from shelfmark.core.release_search import (
-    search_releases_across_sources,
-    serialize_releases_for_book,
-)
+from shelfmark.core.release_search import search_releases_for_book
 from shelfmark.core.utils import transform_cover_url
 
 if TYPE_CHECKING:
@@ -147,13 +144,13 @@ def quick_get(book_id: str, content_type: ContentType, requester: Requester) -> 
         msg = "No release sources are enabled"
         raise QuickGetError(msg)
 
-    _, releases, errors = search_releases_across_sources(
+    found = search_releases_for_book(
         sources, book, content_type=content_type, user_id=requester.user_id
     )
+    serialized, errors = found.releases, found.errors
     preferences = app_config.get(
         _FORMAT_PREFERENCE_KEYS[content_type], [], user_id=requester.user_id
     )
-    serialized = serialize_releases_for_book(releases, book, user_id=requester.user_id)
     best = select_best_release(serialized, preferences)
     if best is None:
         if serialized and not any(release.get("book_match") is True for release in serialized):

@@ -9,13 +9,14 @@ its inner per-source search to :func:`search_source_releases`.
 from __future__ import annotations
 
 import sqlite3
-from dataclasses import asdict
+import time
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 from shelfmark.core import search_deadline
 from shelfmark.core.logger import setup_logger
 from shelfmark.core.redaction import redact_secrets
-from shelfmark.core.search_plan import build_release_search_plan
+from shelfmark.core.search_plan import build_release_search_plan, pick_search_author
 
 if TYPE_CHECKING:
     from shelfmark.core.models import SearchFilters
@@ -106,13 +107,17 @@ def search_source_releases(
 def search_releases_across_sources(
     source_names: list[str],
     search_book: BookMetadata,
+    *,
+    budget: float | None = None,
     **search_kwargs: Any,
 ) -> tuple[dict[str, ReleaseSource], list[Release], list[str]]:
     """Search several sources in order under one shared wall-clock budget.
 
     Returns ``(source_instances, releases, errors)``. Sources not reached before the
     budget runs out are reported as errors instead of searched. ``search_kwargs`` are
-    passed to :func:`search_source_releases` for every source.
+    passed to :func:`search_source_releases` for every source. ``budget`` overrides the
+    configured release search timeout, for a follow-up search that may only spend what
+    an earlier one left.
 
     The budget exists because release search is synchronous and the bypass path it can
     reach used to take minutes per URL; a stuck search outlived every reverse proxy and
@@ -129,7 +134,7 @@ def search_releases_across_sources(
     # should stand down rather than queue its throwaway solve in front of this one.
     warmup.note_user_search()
 
-    with search_deadline.search_deadline():
+    with search_deadline.search_deadline(budget):
         for index, source_name in enumerate(source_names):
             if search_deadline.expired():
                 logger.warning("Release search budget spent; %s not searched", source_name)
@@ -191,3 +196,85 @@ def serialize_releases_for_book(
             return False
 
     return [{**serialize_release(release), "book_match": _matches(release)} for release in releases]
+
+
+@dataclass(frozen=True)
+class BookReleaseSearch:
+    """Releases found for one book, serialized and marked with ``book_match``.
+
+    ``sources`` are the instances of the title search, which the release route reads
+    for column config and search info. ``author_query`` is the title-and-author query
+    of the fallback search, or None when it did not run.
+    """
+
+    sources: dict[str, ReleaseSource]
+    releases: list[dict[str, Any]]
+    errors: list[str]
+    author_query: str | None = None
+
+
+def author_fallback_query(book: BookMetadata) -> str:
+    """The "<title> <primary author>" query of the fallback search, or "" without both."""
+    title = (book.search_title or book.title or "").strip()
+    author = pick_search_author(book)
+    return f"{title} {author}" if title and author else ""
+
+
+def search_releases_for_book(
+    source_names: list[str],
+    book: BookMetadata,
+    *,
+    user_id: int | None,
+    **search_kwargs: Any,
+) -> BookReleaseSearch:
+    """Search for a book's releases, then by title and author if none names the book.
+
+    The first search is title-only (#1293). On a common title an indexer can fill its
+    page with other books of that name and never return this one: MyAnonamouse returned
+    Rebecca Quinn's "Entangled" only for "Entangled Rebecca Quinn". When no release
+    passes ``book_match``, each source that answered the first search is asked once more
+    with "<title> <primary author>" as a manual query, within what is left of the same
+    search budget, and its new releases are added. A source whose first search failed
+    is not asked again. A search the caller already narrowed (``manual_query``,
+    ``source_filters``) gets no fallback.
+    """
+    started = time.monotonic()
+    sources, releases, errors = search_releases_across_sources(
+        source_names, book, user_id=user_id, **search_kwargs
+    )
+    serialized = serialize_releases_for_book(releases, book, user_id=user_id)
+
+    narrowed = bool(search_kwargs.get("manual_query")) or (
+        search_kwargs.get("source_filters") is not None
+    )
+    query = "" if narrowed else author_fallback_query(book)
+    answered = [name for name in source_names if name in sources]
+    if not query or not answered or any(r["book_match"] for r in serialized):
+        return BookReleaseSearch(sources, serialized, errors)
+
+    remaining = search_deadline.budget_seconds() - (time.monotonic() - started)
+    if remaining < search_deadline.DEFAULT_UNIT_RESERVE_SECONDS:
+        logger.info("No release names %r; no time left to search %r", book.title, query)
+        return BookReleaseSearch(sources, serialized, errors)
+
+    logger.info("No release names %r by its author; searching %r", book.title, query)
+    _, more, more_errors = search_releases_across_sources(
+        answered,
+        book,
+        budget=remaining,
+        user_id=user_id,
+        **{**search_kwargs, "manual_query": query},
+    )
+    seen = {(r["source"], r["source_id"]) for r in serialized}
+    added = 0
+    for release in serialize_releases_for_book(more, book, user_id=user_id):
+        key = (release["source"], release["source_id"])
+        if key in seen:
+            continue
+        seen.add(key)
+        serialized.append(release)
+        added += 1
+    matched = sum(1 for r in serialized if r["book_match"])
+    logger.info("Search %r added %d release(s); %d name the book", query, added, matched)
+    errors = [*errors, *(e for e in more_errors if e not in errors)]
+    return BookReleaseSearch(sources, serialized, errors, author_query=query)
