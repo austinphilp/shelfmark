@@ -64,8 +64,6 @@ class _FakeDirectSource:
                 title="The Gun Seller",
                 format="epub",
                 size="2 MB",
-                # Names the book, so the title search is enough and no fallback runs.
-                extra={"author": "Iain Banks"},
             )
         ]
 
@@ -148,8 +146,7 @@ def test_releases_falls_back_to_the_session_users_default_languages(main_module,
                 )
 
     assert resp.status_code == 200
-    # Nothing was found, so the title-and-author fallback searched too, in the same languages.
-    assert planned_languages == [["de"], ["de"]]
+    assert planned_languages == [["de"]]
 
 
 def test_releases_direct_provider_returns_404_when_book_missing(main_module, client):

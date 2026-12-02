@@ -326,6 +326,8 @@ class TestQuickGet:
         )
 
         class _ByQuery:
+            title_only_search = True
+
             def search(self, book, plan, *, expand_search=False, content_type="ebook"):
                 return (
                     [hancock, quinn]

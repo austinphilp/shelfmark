@@ -167,6 +167,8 @@ def _by(author: str, source_id: str) -> Any:
 class _QuerySource:
     """Answers the title search and the title-and-author search from separate lists."""
 
+    title_only_search = True
+
     def __init__(self, title_hits: list[Any], author_hits: list[Any]) -> None:
         self.title_hits = title_hits
         self.author_hits = author_hits
@@ -275,3 +277,48 @@ def test_the_fallback_only_spends_what_the_title_search_left(
     found = _search_with(monkeypatch, src)
     assert src.queries == [None]
     assert found.author_query is None
+
+
+def test_a_source_that_already_searches_with_the_author_is_not_asked_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Anna's Archive, IRC, Soulseek and the like put the author in their first query; a
+    # second one would only cost a rate-limited request.
+    src = _QuerySource([_by("Graham Hancock", "hancock")], [_by("Rebecca Quinn", "quinn")])
+    src.title_only_search = False
+
+    found = _search_with(monkeypatch, src)
+
+    assert src.queries == [None]
+    assert found.author_query is None
+
+
+def test_a_title_search_that_found_nothing_is_not_repeated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # An indexer that ANDs its terms will not find more once the author is added.
+    src = _QuerySource([], [_by("Rebecca Quinn", "quinn")])
+
+    found = _search_with(monkeypatch, src)
+
+    assert src.queries == [None]
+    assert found.releases == []
+
+
+def test_a_failed_fallback_is_not_reported_as_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The route answers 503 when it has errors and no releases; the user asked for the
+    # title search, which worked.
+    src = _QuerySource([_by("Graham Hancock", "hancock")], [])
+
+    def _search(book: BookMetadata, plan: Any, **kwargs: Any) -> list[Any]:
+        if plan.manual_query:
+            raise SourceUnavailableError("could not reach Prowlarr")
+        return _QuerySource.search(src, book, plan, **kwargs)
+
+    src.search = _search  # type: ignore[method-assign]
+
+    found = _search_with(monkeypatch, src)
+
+    assert found.author_query == "Entangled Rebecca Quinn"
+    assert found.errors == []
+    assert _matches(found) == {"hancock": False}

@@ -280,6 +280,7 @@ class NewznabSource(ReleaseSource):
     """Release source for any Newznab-compatible indexer or aggregator."""
 
     name = "newznab"
+    title_only_search: ClassVar[bool] = True
     display_name = "Newznab"
     supported_content_types: ClassVar[list[str]] = ["ebook", "audiobook"]
 

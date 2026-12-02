@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from shelfmark.core import search_deadline
 from shelfmark.core.logger import setup_logger
 from shelfmark.core.redaction import redact_secrets
-from shelfmark.core.search_plan import build_release_search_plan, pick_search_author
+from shelfmark.core.search_plan import author_fallback_query, build_release_search_plan
 
 if TYPE_CHECKING:
     from shelfmark.core.models import SearchFilters
@@ -213,13 +213,6 @@ class BookReleaseSearch:
     author_query: str | None = None
 
 
-def author_fallback_query(book: BookMetadata) -> str:
-    """The "<title> <primary author>" query of the fallback search, or "" without both."""
-    title = (book.search_title or book.title or "").strip()
-    author = pick_search_author(book)
-    return f"{title} {author}" if title and author else ""
-
-
 def search_releases_for_book(
     source_names: list[str],
     book: BookMetadata,
@@ -232,11 +225,17 @@ def search_releases_for_book(
     The first search is title-only (#1293). On a common title an indexer can fill its
     page with other books of that name and never return this one: MyAnonamouse returned
     Rebecca Quinn's "Entangled" only for "Entangled Rebecca Quinn". When no release
-    passes ``book_match``, each source that answered the first search is asked once more
-    with "<title> <primary author>" as a manual query, within what is left of the same
-    search budget, and its new releases are added. A source whose first search failed
-    is not asked again. A search the caller already narrowed (``manual_query``,
-    ``source_filters``) gets no fallback.
+    passes ``book_match``, each title-only source (``ReleaseSource.title_only_search``)
+    whose title search returned releases is asked once more with "<title> <primary
+    author>" as a manual query, within what is left of the same search budget, and its
+    new releases are added. Other sources already search with the author, a source that
+    returned nothing for the title will not find more with the author added, and a
+    failed source is not asked again. A search the caller already narrowed
+    (``manual_query``, ``source_filters``) gets no fallback.
+
+    The fallback's own errors are logged, not returned: the user asked for the title
+    search, and a failed extra search must not turn its honest "no releases" into an
+    error.
     """
     started = time.monotonic()
     sources, releases, errors = search_releases_across_sources(
@@ -248,7 +247,12 @@ def search_releases_for_book(
         search_kwargs.get("source_filters") is not None
     )
     query = "" if narrowed else author_fallback_query(book)
-    answered = [name for name in source_names if name in sources]
+    returned = {r["source"] for r in serialized}
+    answered = [
+        name
+        for name in source_names
+        if name in returned and getattr(sources.get(name), "title_only_search", False)
+    ]
     if not query or not answered or any(r["book_match"] for r in serialized):
         return BookReleaseSearch(sources, serialized, errors)
 
@@ -276,5 +280,6 @@ def search_releases_for_book(
         added += 1
     matched = sum(1 for r in serialized if r["book_match"])
     logger.info("Search %r added %d release(s); %d name the book", query, added, matched)
-    errors = [*errors, *(e for e in more_errors if e not in errors)]
+    for error in more_errors:
+        logger.warning("Title-and-author search failed: %s", error)
     return BookReleaseSearch(sources, serialized, errors, author_query=query)

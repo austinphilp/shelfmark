@@ -399,6 +399,10 @@ class ReleaseSource(ABC):
         "audiobook",
     ]  # Content types this source supports
     can_be_default: bool = True  # Whether this source can be selected as default in settings
+    # True when search() sends the title without the author (#1293). Only such a source
+    # gets the title-and-author fallback search (release_search.search_releases_for_book);
+    # every other source already puts the author in its query.
+    title_only_search: ClassVar[bool] = False
 
     @abstractmethod
     def search(

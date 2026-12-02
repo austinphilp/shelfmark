@@ -459,6 +459,43 @@ class TestReleaseListing:
         marks = {r["source_id"]: r["book_match"] for r in resp.get_json()["releases"]}
         assert marks == {"herbert": True, "other": False}
 
+    def test_get_receives_what_only_the_title_and_author_search_found(self, client, main_module):
+        # Rebecca Quinn's "Entangled": the title search returns only another author's book.
+        from shelfmark.release_sources import Release
+
+        class _TitleOnly(_Source):
+            title_only_search = True
+
+        def _release(author: str, source_id: str) -> Release:
+            return Release(
+                source="direct_download",
+                source_id=source_id,
+                title="Entangled",
+                format="m4b",
+                extra={"author": author},
+            )
+
+        def _search(name, book, **kwargs):
+            if kwargs.get("manual_query") == "Entangled Rebecca Quinn":
+                return _TitleOnly(), [_release("Rebecca Quinn", "quinn")], None
+            return _TitleOnly(), [_release("Graham Hancock", "hancock")], None
+
+        with patch("shelfmark.core.release_search.search_source_releases", side_effect=_search):
+            resp = _list_releases(
+                client,
+                main_module,
+                {"provider": "hardcover", "book_id": "42"},
+                book=_book(title="Entangled", authors=["Rebecca Quinn"]),
+            )
+
+        assert resp.status_code == 200
+        body = resp.get_json()
+        marks = {r["source_id"]: r["book_match"] for r in body["releases"]}
+        assert marks == {"hancock": False, "quinn": True}
+        assert body["search_info"] == {
+            "direct_download": {"search_type": "title", "total_results": 1}
+        }
+
     def test_an_unavailable_source_returns_503(self, client, main_module):
         with patch(
             "shelfmark.core.release_search.search_source_releases",

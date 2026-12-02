@@ -8,7 +8,7 @@ import requests
 from shelfmark.core.config import config
 from shelfmark.core.logger import setup_logger
 from shelfmark.core.request_helpers import normalize_optional_text
-from shelfmark.core.search_plan import build_release_search_plan
+from shelfmark.core.search_plan import author_fallback_query, build_release_search_plan
 from shelfmark.core.utils import normalize_http_url
 from shelfmark.download.clients import (
     DownloadClient,
@@ -338,25 +338,26 @@ class ProwlarrHandler(ExternalClientHandler):
             search_title=title,
             search_author=task.author,
         )
-        # No language default here on purpose: this re-finds one exact release by its
-        # guid, and Prowlarr does not filter on plan.languages anyway.
-        plan = build_release_search_plan(
-            book,
-            indexers=[indexer] if indexer is not None else None,
-        )
-
+        indexers = [indexer] if indexer is not None else None
+        # Get may have found the release only by title and author (see
+        # release_search.search_releases_for_book), so that search is the second try.
+        queries = [None, author_fallback_query(book) or None]
         source = ProwlarrSource()
-        results = source.search(book, plan, content_type=task.content_type or "ebook")
-        for release in results:
-            raw_release = get_release(release.source_id)
-            if raw_release is None:
-                continue
-            if not self._raw_release_matches_task(raw_release, task.task_id):
-                continue
+        for manual_query in dict.fromkeys(queries):
+            # No language default here on purpose: this re-finds one exact release by its
+            # guid, and Prowlarr does not filter on plan.languages anyway.
+            plan = build_release_search_plan(book, manual_query=manual_query, indexers=indexers)
+            results = source.search(book, plan, content_type=task.content_type or "ebook")
+            for release in results:
+                raw_release = get_release(release.source_id)
+                if raw_release is None:
+                    continue
+                if not self._raw_release_matches_task(raw_release, task.task_id):
+                    continue
 
-            cache_release(task.task_id, raw_release)
-            logger.info("Refreshed Prowlarr release: %s", task.task_id)
-            return raw_release
+                cache_release(task.task_id, raw_release)
+                logger.info("Refreshed Prowlarr release: %s", task.task_id)
+                return raw_release
 
         return None
 

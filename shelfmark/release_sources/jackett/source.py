@@ -82,6 +82,7 @@ class JackettSource(ReleaseSource):
     """Jackett release source for ebooks and audiobooks."""
 
     name = "jackett"
+    title_only_search: ClassVar[bool] = True
     display_name = "Jackett"
     supported_content_types: ClassVar[list[str]] = ["ebook", "audiobook"]
 

@@ -336,6 +336,51 @@ class TestProwlarrHandlerDownloadErrors:
             remove_release(task_id)
             remove_release(other_id)
 
+    def test_refresh_also_searches_by_title_and_author(self):
+        """Get may have found the release only by title and author, so refresh tries that too."""
+        task_id = "quinn-guid-1"
+        queries: list[str | None] = []
+
+        def mock_search(_book, plan, **_kwargs):
+            queries.append(plan.manual_query)
+            if plan.manual_query != "Entangled Rebecca Quinn":
+                return []
+            cache_release(
+                task_id,
+                {
+                    "guid": task_id,
+                    "protocol": "torrent",
+                    "downloadUrl": "https://prowlarr.example.com/download/quinn",
+                    "title": "Entangled",
+                },
+            )
+            return [
+                Release(
+                    source="prowlarr",
+                    source_id=task_id,
+                    title="Entangled",
+                    protocol=ReleaseProtocol.TORRENT,
+                )
+            ]
+
+        remove_release(task_id)
+        try:
+            with patch(
+                "shelfmark.release_sources.prowlarr.handler.ProwlarrSource.search",
+                side_effect=mock_search,
+            ):
+                task = DownloadTask(
+                    task_id=task_id, source="prowlarr", title="Entangled", author="Rebecca Quinn"
+                )
+
+                refreshed = ProwlarrHandler()._refresh_release(task)
+
+            assert queries == [None, "Entangled Rebecca Quinn"]
+            assert refreshed is not None
+            assert refreshed["guid"] == task_id
+        finally:
+            remove_release(task_id)
+
     def test_magnet_result_does_not_trigger_prowlarr_url_refresh(self):
         """Magnet failures should not be treated as expired Prowlarr proxy URLs."""
         task_id = "magnet-guid-1"

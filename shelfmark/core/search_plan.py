@@ -165,6 +165,18 @@ def _pick_search_title(book: BookMetadata) -> str:
     return book.search_title or book.title
 
 
+def author_fallback_query(book: BookMetadata) -> str:
+    """The "<title> <primary author>" query of the fallback search, or "" without both.
+
+    Title-only sources (#1293) can miss a book with a common title entirely; this is the
+    manual query that finds it again, used by the release search and by Prowlarr's
+    refresh of a release the title search did not return.
+    """
+    title = (_pick_search_title(book) or "").strip()
+    author = pick_search_author(book)
+    return f"{title} {author}" if title and author else ""
+
+
 def build_release_search_plan(
     book: BookMetadata,
     languages: list[str] | None = None,

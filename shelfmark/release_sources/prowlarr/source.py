@@ -821,6 +821,7 @@ class ProwlarrSource(ReleaseSource):
     """Prowlarr release source for ebooks and audiobooks."""
 
     name = "prowlarr"
+    title_only_search: ClassVar[bool] = True
     display_name = "Prowlarr"
     supported_content_types: ClassVar[list[str]] = [
         "ebook",
