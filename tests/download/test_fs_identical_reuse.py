@@ -1,0 +1,106 @@
+"""Re-running a transfer must not duplicate a file that is already in place.
+
+A Retry after a failed post-transfer hook replays the whole import. Before this
+behaviour the fs helpers renamed every collision to `_N`, so the library ended up
+with two byte-identical copies of the same book. These tests pin both sides:
+identical content is reused, different content still gets a `_N` name.
+"""
+
+import os
+from pathlib import Path
+
+import pytest
+
+from shelfmark.download.fs import atomic_copy, atomic_hardlink, atomic_move
+
+
+def _write(path: Path, data: bytes) -> Path:
+    path.write_bytes(data)
+    return path
+
+
+@pytest.mark.parametrize("transfer", [atomic_copy, atomic_hardlink, atomic_move])
+def test_identical_existing_file_is_reused(tmp_path, transfer):
+    # The destination already holds the same bytes from an earlier import.
+    src_dir = tmp_path / "src"
+    lib = tmp_path / "lib"
+    src_dir.mkdir()
+    lib.mkdir()
+    source = _write(src_dir / "Book.m4b", b"audio" * 1000)
+    dest = _write(lib / "Book.m4b", b"audio" * 1000)
+
+    result = transfer(source, dest)
+
+    assert result == dest
+    assert sorted(p.name for p in lib.iterdir()) == ["Book.m4b"]
+    assert dest.read_bytes() == b"audio" * 1000
+    # Only a move consumes its source; copy and hardlink keep it for seeding.
+    assert source.exists() is (transfer is not atomic_move)
+
+
+@pytest.mark.parametrize("transfer", [atomic_copy, atomic_hardlink, atomic_move])
+def test_same_size_different_content_still_gets_suffix(tmp_path, transfer):
+    # Equal size is not enough: a byte difference must keep today's `_N` naming.
+    src_dir = tmp_path / "src"
+    lib = tmp_path / "lib"
+    src_dir.mkdir()
+    lib.mkdir()
+    source = _write(src_dir / "Book.m4b", b"A" * 4096)
+    dest = _write(lib / "Book.m4b", b"B" * 4096)
+
+    result = transfer(source, dest)
+
+    assert result == lib / "Book_1.m4b"
+    assert result.read_bytes() == b"A" * 4096
+    assert dest.read_bytes() == b"B" * 4096
+
+
+@pytest.mark.parametrize("transfer", [atomic_copy, atomic_hardlink, atomic_move])
+def test_identical_file_found_at_suffixed_slot_is_reused(tmp_path, transfer):
+    # Multi-file books whose template has no part number land at Name, Name_1, ...
+    # A rerun must find each file's earlier slot instead of appending past the end.
+    src_dir = tmp_path / "src"
+    lib = tmp_path / "lib"
+    src_dir.mkdir()
+    lib.mkdir()
+    _write(lib / "Book.mp3", b"part-one")
+    _write(lib / "Book_1.mp3", b"part-two")
+    source = _write(src_dir / "02.mp3", b"part-two")
+
+    result = transfer(source, lib / "Book.mp3")
+
+    assert result == lib / "Book_1.mp3"
+    assert sorted(p.name for p in lib.iterdir()) == ["Book.mp3", "Book_1.mp3"]
+
+
+def test_rerun_of_multifile_batch_adds_no_files(tmp_path):
+    # Replays the reported duplicate: every part maps to the same name, imported twice.
+    src_dir = tmp_path / "src"
+    lib = tmp_path / "lib"
+    src_dir.mkdir()
+    lib.mkdir()
+    sources = [_write(src_dir / f"{i:02}.mp3", f"part-{i}".encode()) for i in range(5)]
+
+    first = [atomic_copy(s, lib / "Book.mp3") for s in sources]
+    second = [atomic_copy(s, lib / "Book.mp3") for s in sources]
+
+    assert second == first
+    assert len(list(lib.iterdir())) == 5
+
+
+def test_hardlink_rerun_reuses_existing_link(tmp_path):
+    # Same inode means the earlier run's hardlink is already the right file.
+    source = _write(tmp_path / "src.m4b", b"audio")
+    dest = tmp_path / "dest.m4b"
+    os.link(source, dest)
+
+    assert atomic_hardlink(source, dest) == dest
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["dest.m4b", "src.m4b"]
+
+
+def test_empty_source_is_never_matched(tmp_path):
+    # A zero-byte destination may be another writer's O_EXCL placeholder, not a finished file.
+    source = _write(tmp_path / "src.txt", b"")
+    dest = _write(tmp_path / "dest.txt", b"")
+
+    assert atomic_copy(source, dest) == tmp_path / "dest_1.txt"

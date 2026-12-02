@@ -8,6 +8,7 @@ import contextlib
 import errno
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -493,6 +494,61 @@ def _publish_temp_file(temp_path: Path, dest_path: Path) -> bool:
         return True
 
 
+_COMPARE_CHUNK_BYTES = 1024 * 1024
+
+
+def _same_content(source_path: Path, candidate: Path) -> bool:
+    """Return True when `candidate` is a regular file holding exactly `source_path`'s bytes.
+
+    A size check rules out almost every mismatch cheaply; only equal sizes pay for a
+    full byte comparison. Any error reading either file counts as "not the same",
+    so callers fall back to their usual `_N` collision naming.
+    """
+    try:
+        candidate_stat = candidate.lstat()
+        source_stat = source_path.stat()
+        if not stat.S_ISREG(candidate_stat.st_mode):
+            return False
+        # Empty files are skipped: a zero-byte candidate may be another writer's
+        # O_EXCL placeholder (see `_claim_destination`) rather than a finished file.
+        if source_stat.st_size == 0 or candidate_stat.st_size != source_stat.st_size:
+            return False
+        if (candidate_stat.st_dev, candidate_stat.st_ino) == (
+            source_stat.st_dev,
+            source_stat.st_ino,
+        ):
+            return True
+        with source_path.open("rb") as src, candidate.open("rb") as dst:
+            while True:
+                a = src.read(_COMPARE_CHUNK_BYTES)
+                b = dst.read(_COMPARE_CHUNK_BYTES)
+                if a != b:
+                    return False
+                if not a:
+                    return True
+    except OSError:
+        return False
+
+
+def _reuse_identical(source_path: Path, candidate: Path, action: str) -> bool:
+    """Return True (and log) when an existing `candidate` already holds the source's content.
+
+    Re-running a transfer (for example a Retry after a failed post-transfer hook)
+    would otherwise add a `_N` duplicate of a file that is already in place.
+    """
+    if not run_blocking_io(_same_content, source_path, candidate):
+        return False
+    logger.info("Skipping %s: %s already exists with identical content", action, candidate)
+    return True
+
+
+def _is_same_path(a: Path, b: Path) -> bool:
+    try:
+        return run_blocking_io(a.resolve) == run_blocking_io(b.resolve)
+    except OSError:
+        return os.path.normpath(str(a)) == os.path.normpath(str(b))
+
+
 def _move_via_copy(source_path: Path, dest_path: Path, max_attempts: int) -> Path:
     """Deliver a move as copy + source unlink.
 
@@ -541,6 +597,10 @@ def atomic_move(source_path: Path, dest_path: Path, max_attempts: int = 100) -> 
         # Check for existing file (os.rename would overwrite on Unix)
         claimed = False
         if run_blocking_io(try_path.exists):
+            if _reuse_identical(source_path, try_path, "move"):
+                if not _is_same_path(source_path, try_path):
+                    run_blocking_io(source_path.unlink)
+                return try_path
             # Some filesystems can report false positives for exists() with
             # special characters. Probe with O_EXCL to confirm.
             claimed = _claim_destination(try_path)
@@ -704,6 +764,8 @@ def atomic_hardlink(source_path: Path, dest_path: Path, max_attempts: int = 100)
             if attempt > 0:
                 logger.info("File collision resolved: %s", try_path.name)
         except FileExistsError:
+            if _reuse_identical(source_path, try_path, "hardlink"):
+                return try_path
             continue
         except OSError as e:
             permission_error = _is_permission_error(e)
@@ -756,6 +818,8 @@ def atomic_copy(source_path: Path, dest_path: Path, max_attempts: int = 100) -> 
     for attempt in range(max_attempts):
         try_path = dest_path if attempt == 0 else parent / f"{base}_{attempt}{ext}"
         if run_blocking_io(try_path.exists):
+            if _reuse_identical(source_path, try_path, "copy"):
+                return try_path
             continue
 
         # Known-undeletable destination: skip the temp file entirely, otherwise

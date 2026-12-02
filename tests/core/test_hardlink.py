@@ -214,9 +214,10 @@ class TestAtomicHardlink:
         """Keeps extension when adding counter suffix."""
         from shelfmark.download.fs import atomic_hardlink as _atomic_hardlink
 
-        source = tmp_path / "book.epub"
+        # Source lives elsewhere; the destination holds a different book of the same name.
+        source = tmp_path / "incoming.epub"
         source.write_bytes(b"epub content")
-        (tmp_path / "book.epub").touch()
+        (tmp_path / "book.epub").write_bytes(b"other book")
 
         result = _atomic_hardlink(source, tmp_path / "book.epub")
 
