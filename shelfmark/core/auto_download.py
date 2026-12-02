@@ -497,12 +497,15 @@ def release_names_book(
     bundle, not an unwanted language. Format and seeders are left to the caller, so a
     one-click Get can keep ranking by the user's own format preferences. Unlike
     ``strict_match``, any of the book's authors may be the one the release names, so
-    a co-written book listed under its second author still counts.
+    a co-written book listed under its second author still counts. Only names with a
+    usable surname are tried: ``_author_match`` passes any release for a name it cannot
+    read ("村上春樹", "Q"), which must not let a readable co-author's book match anyone.
     """
-    authors = [name for name in dict.fromkeys([book.search_author, *(book.authors or [])]) if name]
+    names: list[str] = [name for name in (book.search_author, *(book.authors or [])) if name]
+    readable = [name for name in dict.fromkeys(names) if author_surname(name)]
     author_ok = (
-        any(_author_match(replace(book, search_author=name), release) for name in authors)
-        if authors
+        any(_author_match(replace(book, search_author=name), release) for name in readable)
+        if readable
         else _author_match(book, release)
     )
     return (

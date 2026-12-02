@@ -307,6 +307,55 @@ class TestQuickGet:
 
         assert quick_get.quick_get("hardcover:42", "audiobook", REQUESTER).format == "m4b"
 
+    def test_an_unreadable_co_author_does_not_let_any_author_match(self, wired_get):
+        # A name with no usable surname is skipped rather than treated as "no author".
+        wired_get.book = _book(
+            title="Good Omens", authors=["Terry Pratchett", "村上春樹"], series_name=None
+        )
+        wired_get.releases = [
+            Release(
+                source="prowlarr",
+                source_id="smith",
+                title="Good Omens",
+                format="m4b",
+                extra={"author": "John Smith"},
+            )
+        ]
+
+        with pytest.raises(QuickGetError, match="No audiobook release matches"):
+            quick_get.quick_get("hardcover:42", "audiobook", REQUESTER)
+
+    def test_the_no_match_message_keeps_the_first_source_error(self, wired_get, monkeypatch):
+        wired_get.book = _book(title="Entangled", authors=["Rebecca Quinn"], series_name=None)
+        hancock = Release(
+            source="prowlarr",
+            source_id="hancock",
+            title="Entangled",
+            format="m4b",
+            extra={"author": "Graham Hancock"},
+        )
+        monkeypatch.setattr(
+            quick_get,
+            "search_releases_across_sources",
+            lambda *a, **kw: ({}, [hancock], ["irc: offline"]),
+        )
+
+        with pytest.raises(QuickGetError, match=r"No audiobook release matches .*\(irc: offline\)"):
+            quick_get.quick_get("hardcover:42", "audiobook", REQUESTER)
+
+    def test_a_matcher_error_marks_the_release_unmatched_without_failing(self, monkeypatch):
+        from shelfmark.core.release_search import serialize_releases_for_book
+
+        def _boom(*args, **kwargs):
+            raise ValueError("bad title")
+
+        monkeypatch.setattr("shelfmark.core.auto_download.release_names_book", _boom)
+        release = Release(source="prowlarr", source_id="r1", title="Entangled", format="m4b")
+
+        serialized = serialize_releases_for_book([release], _book(), user_id=1)
+
+        assert [(r["source_id"], r["book_match"]) for r in serialized] == [("r1", False)]
+
     def test_surfaces_queue_failures(self, wired_get):
         wired_get.queue_result = (False, "Already in queue")
 
