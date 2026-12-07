@@ -313,6 +313,34 @@ class TestMamQuery:
             assert len(search(client, WAR_OF_THE_SPARK)) == 1
         assert client.read_timeouts[-1] == 5
 
+    def test_spent_release_budget_keeps_what_was_found(self, search, monkeypatch):
+        """Out of release-search time after one indexer answered: keep its releases."""
+        clock = [0.0]
+        monkeypatch.setattr(prowlarr_source.time, "monotonic", lambda: clock[0])
+
+        def slow_mam(indexer_id, query):
+            if indexer_id == MAM:
+                clock[0] = 61
+
+        client = _Client(hits={(MAM, "Magic")}, on_call=slow_mam)
+        with search_deadline.search_deadline(60):
+            assert len(search(client, WAR_OF_THE_SPARK)) == 1
+        assert client.calls == [(MAM, "Magic")]
+
+    def test_spent_release_budget_with_nothing_found_is_a_timeout(self, search, monkeypatch):
+        """Running out before anything answered must not read as "no releases"."""
+        clock = [0.0]
+        monkeypatch.setattr(prowlarr_source.time, "monotonic", lambda: clock[0])
+
+        def slow_mam(indexer_id, query):
+            if indexer_id == MAM:
+                clock[0] = 61
+
+        client = _Client(on_call=slow_mam)
+        with search_deadline.search_deadline(60), pytest.raises(TimeoutError):
+            search(client, WAR_OF_THE_SPARK)
+        assert client.calls == [(MAM, "Magic")]
+
     def test_fallback_tries_the_title_before_a_genre_subtitle(self, search):
         book = BookMetadata(
             provider="hardcover",

@@ -1194,13 +1194,18 @@ class ProwlarrSource(ReleaseSource):
         try:
             auto_expand_enabled = config.get("PROWLARR_AUTO_EXPAND", False)
             search_budget = _search_budget_seconds(client.indexer_timeout)
-            # Inside a release search, stay within what its budget has left: the MAM
-            # retry below and a later title-and-author search (search_releases_for_book)
-            # must not carry the whole search past RELEASE_SEARCH_TIMEOUT.
-            release_deadline = search_deadline.current()
-            if release_deadline is not None:
-                search_budget = min(search_budget, max(0.0, release_deadline.remaining))
             deadline = time.monotonic() + search_budget
+            # Inside a release search, also stop at what its budget has left
+            # (RELEASE_SEARCH_TIMEOUT): the MAM retry and enrichment below, and a later
+            # title-and-author search (search_releases_for_book), must not run past it.
+            # Unlike Prowlarr's own budget, running out of this one keeps what was found.
+            release_deadline = search_deadline.current()
+            stop_at = (
+                min(deadline, time.monotonic() + max(0.0, release_deadline.remaining))
+                if release_deadline is not None
+                else deadline
+            )
+            release_budget_spent = False
             try:
                 enabled_indexers = client.get_enabled_indexers_detailed(raise_on_error=True)
             except _PROWLARR_REQUEST_ERRORS as e:
@@ -1231,6 +1236,20 @@ class ProwlarrSource(ReleaseSource):
             def _check_timeout() -> None:
                 if time.monotonic() > deadline:
                     _raise_timeout_error(f"Prowlarr search timed out after {int(search_budget)}s")
+
+            def stop_on_spent_release_budget(outcome: _IndexerSearchOutcome) -> None:
+                """Stop once the release search's budget is spent, keeping what was found.
+
+                With nothing found yet, that is a timeout, not "no releases".
+                """
+                nonlocal release_budget_spent
+                if not outcome.results and not all_results:
+                    _raise_timeout_error("Prowlarr search ran out of the release search budget")
+                if not release_budget_spent:
+                    logger.warning(
+                        "Prowlarr: release search budget spent; keeping the results found so far"
+                    )
+                release_budget_spent = True
 
             # Prowlarr's own search skips an indexer in failure back-off; the
             # per-indexer Torznab endpoint answers 429 instead.
@@ -1286,12 +1305,19 @@ class ProwlarrSource(ReleaseSource):
                     # requests may only use what is left of the budget.
                     torznab_search = client.torznab_search
                     if mam_only:
-                        remaining = deadline - time.monotonic()
+                        remaining = stop_at - time.monotonic()
                         if remaining <= 0:
                             break
                         torznab_search = partial(torznab_search, read_timeout=remaining)
                     else:
                         _check_timeout()
+                        if time.monotonic() > stop_at:
+                            stop_on_spent_release_budget(outcome)
+                            break
+                        if release_deadline is not None:
+                            torznab_search = partial(
+                                torznab_search, read_timeout=stop_at - time.monotonic()
+                            )
                     outcome.attempted += 1
                     try:
                         raw = torznab_search(
@@ -1334,6 +1360,8 @@ class ProwlarrSource(ReleaseSource):
                     mam_queries_with_results.append(mam_query)
 
             for idx, variant in enumerate(variants, start=1):
+                if release_budget_spent:
+                    break
                 _check_timeout()
                 query = variant.title
                 # A manual query is the user's own words and goes out untouched.
@@ -1354,6 +1382,7 @@ class ProwlarrSource(ReleaseSource):
                     and outcome.attempted
                     and categories
                     and auto_expand_enabled
+                    and not release_budget_spent
                 ):
                     _check_timeout()
                     logger.info(
@@ -1401,7 +1430,7 @@ class ProwlarrSource(ReleaseSource):
                     series_name=book.series_name,
                     already_sent=mam_queries_sent,
                 ):
-                    if time.monotonic() > deadline:
+                    if time.monotonic() > stop_at:
                         break
                     logger.info(
                         "Prowlarr: no MyAnonamouse results, retrying as '%s'", fallback_query
@@ -1510,7 +1539,7 @@ class ProwlarrSource(ReleaseSource):
                         mam_session_id,
                         mam_queries_with_results,
                         mam_search_options(mam_indexer, mam_categories),
-                        deadline,
+                        stop_at,
                     )
                 except _PROWLARR_REQUEST_ERRORS:
                     # Enrichment only decorates rows; never let it lose the search.
