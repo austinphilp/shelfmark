@@ -19,6 +19,7 @@ export interface PerUserSettings {
   BEST_RELEASE_FORMATS_EBOOK?: OrderableListItem[];
   BEST_RELEASE_FORMATS_AUDIOBOOK?: OrderableListItem[];
   USER_NOTIFICATION_ROUTES?: Array<Record<string, unknown>>;
+  HARDCOVER_SYNC_TOKEN?: string;
   REQUESTS_ENABLED?: boolean;
   REQUEST_POLICY_DEFAULT_EBOOK?: string;
   REQUEST_POLICY_DEFAULT_AUDIOBOOK?: string;

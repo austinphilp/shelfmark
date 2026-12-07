@@ -208,6 +208,16 @@ TableField(
 )
 ```
 
+A column with `"type": "password"` is blank in the settings API response, and its value is restored from the saved row on a save or a Test, so the plugin has to declare it in `TABLE_SECRET_COLUMNS` in `shelfmark/core/table_secrets.py` together with the column the row is matched by (usually the address the secret belongs to). A row is matched on that address, and its other cells decide between saved rows that share one; position decides only when every row keeps its address and other cells, in the same order:
+
+```python
+TABLE_SECRET_COLUMNS = {
+    "MY_PLUGIN_CONNECTIONS": ("api_key", "url"),
+}
+```
+
+A column that holds a URL carrying its own credential, such as an Apprise route URL, goes in `TABLE_CREDENTIAL_URL_COLUMNS` instead; on read its credential is replaced by `(removed)`, and an unchanged masked value is restored from the saved URL. The credential is the parts Apprise treats as private, plus the values of its custom header, query and payload parameters (`+`, `-` and `:` parameter names). A blank or masked cell is only ever filled from a saved row with the same address (or mask); the other cells only decide between saved rows that share it, so a saved secret cannot follow a row to a new address. The coverage test in `tests/core/test_table_secrets.py` fails until a new password-type column is listed.
+
 ### ActionButton
 
 Button that executes a callback function. Does not store a value.
@@ -231,15 +241,17 @@ def my_callback_fn():
         return {"success": False, "message": f"Failed: {str(e)}"}
 ```
 
-A callback that declares a `current_values` parameter receives the form's current, unsaved values as a dict, so a "Test connection" button can test what the user just typed instead of what was last saved:
+A callback that declares a `current_values` parameter receives the form's current, unsaved values as a dict, so a "Test connection" button can test what the user just typed instead of what was last saved. A password field left empty isn't in the dict, so fall back to the saved value for it:
 
 ```python
+from shelfmark.core.config import config
+
 def my_callback_fn(current_values: dict):
-    api_key = current_values.get("MY_PLUGIN_API_KEY", "")
+    api_key = current_values.get("MY_PLUGIN_API_KEY") or config.get("MY_PLUGIN_API_KEY", "")
     ...
 ```
 
-A Test action that sends a stored secret to an address taken from a settings field must be listed in `ACTION_SECRET_DESTINATIONS` in `shelfmark/core/action_secrets.py`, pairing the secret with every address field the callback reads. A secret sent only to a host fixed in code goes in `FIXED_DESTINATION_SECRETS` instead, and a password field that no action sends goes in `NOT_SENT_BY_ACTIONS`. The coverage test fails until every password field on a tab with an action that receives the form values is in one of the three. It does not check address fields: a callback that starts reading a new address field must add that field to its map entry. A second test fails until every such action on a tab with a password field is either in `ACTION_SECRET_DESTINATIONS` or listed, with its reason, in `ACTIONS_WITHOUT_SECRETS` in `tests/core/test_action_secrets.py`. An address field the request leaves out is unchanged. One it sends counts as changed when its trimmed value, without a trailing slash, differs from the saved one; a checkbox counts as unchanged only when the request sends a real boolean equal to the saved value, or to the field default when nothing is saved.
+A Test action that sends a stored secret to an address taken from a settings field must be listed in `ACTION_SECRET_DESTINATIONS` in `shelfmark/core/action_secrets.py`, pairing the secret with every address field the callback reads. A secret sent only to a host fixed in code goes in `FIXED_DESTINATION_SECRETS` instead, and a password field that no action sends goes in `NOT_SENT_BY_ACTIONS`. The coverage test fails until every password field on a tab with an action that receives the form values is in one of the three. It does not check address fields: a callback that starts reading a new address field must add that field to its map entry. A second test fails until every such action on a tab with a password field is either in `ACTION_SECRET_DESTINATIONS` or listed, with its reason, in `ACTIONS_WITHOUT_SECRETS` in `tests/core/test_action_secrets.py`. An address field the request leaves out is unchanged. One it sends counts as changed when its trimmed value, without a trailing slash, differs from the saved one; a checkbox counts as unchanged only when the request sends a real boolean equal to the saved value, or to the field default when nothing is saved; a number field (the SMTP port) compares as the whole number `int()` reads from it, so `587.5` and `"0587"` are port 587, while a value `int()` cannot read, such as `"587.5"` or a boolean, compares as text; a choice field compares without regard to case. Saving the tab, in the settings or in onboarding, checks the same pairs against the saved settings files, not the settings cache: a save that changes a paired address and leaves its stored secret blank is refused, and so is a save whose saved file cannot be read, because the check cannot tell which secret it would keep.
 
 The decorator calls your settings function as soon as the module is imported, so define the callback above `@register_settings`, not below it.
 
@@ -725,15 +737,19 @@ The full source and handler interfaces, and how to register the module, are in t
       "group": "metadata_providers",
       "fields": [
         {
-          "type": "password",
           "key": "MY_PLUGIN_API_KEY",
           "label": "API Key",
+          "type": "PasswordField",
           "description": "Your API key",
-          "hasValue": true,
-          "value": "",
           "required": true,
           "disabled": false,
-          "requiresRestart": false
+          "disabledReason": "",
+          "requiresRestart": false,
+          "userOverridable": false,
+          "hiddenInUi": false,
+          "placeholder": "",
+          "value": "",
+          "fromEnv": false
         }
       ]
     }

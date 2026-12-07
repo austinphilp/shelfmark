@@ -2,14 +2,17 @@ import { useCallback, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import { useBodyScrollLock } from '../hooks/useBodyScrollLock';
+import { useDialogFocus } from '../hooks/useDialogFocus';
 import { useEscapeKey } from '../hooks/useEscapeKey';
 import { useMountEffect } from '../hooks/useMountEffect';
 import type { Book, ButtonStateInfo } from '../types';
 import { isMetadataBook } from '../types';
 import { bookSupportsTargets } from '../utils/bookTargetLoader';
 import { isUserCancelledError } from '../utils/errors';
+import type { PendingRequestKeys } from '../utils/requestedBooks';
+import { NO_PENDING_REQUESTS, requestedFormats } from '../utils/requestedBooks';
 import { BookTargetDropdown } from './BookTargetDropdown';
-import { LibraryBadge, isInLibrary } from './shared';
+import { LibraryBadges, RequestedBadges, ownedFormats } from './shared';
 
 interface DetailsModalProps {
   book: Book | null;
@@ -20,6 +23,7 @@ interface DetailsModalProps {
   buttonState: ButtonStateInfo;
   showReleaseSourceLinks?: boolean;
   onShowToast?: (message: string, type: 'success' | 'error' | 'info') => void;
+  pendingRequests?: PendingRequestKeys;
 }
 
 interface DetailsModalAutoCloseProps {
@@ -46,6 +50,7 @@ export const DetailsModal = ({
   buttonState,
   showReleaseSourceLinks = true,
   onShowToast,
+  pendingRequests = NO_PENDING_REQUESTS,
 }: DetailsModalProps) => {
   const [isQueuing, setIsQueuing] = useState(false);
   const [isClosing, setIsClosing] = useState(false);
@@ -60,6 +65,7 @@ export const DetailsModal = ({
 
   useBodyScrollLock(Boolean(book));
   useEscapeKey(Boolean(book), handleClose);
+  const dialogFocus = useDialogFocus();
 
   const hasBookTargets = Boolean(book && isMetadataBook(book) && bookSupportsTargets(book));
 
@@ -163,6 +169,7 @@ export const DetailsModal = ({
         aria-label="Close details"
       />
       <div
+        {...dialogFocus}
         className={`details-container relative z-10 h-full w-full sm:h-auto ${isClosing ? 'settings-modal-exit' : 'settings-modal-enter'}`}
         role="dialog"
         aria-modal="true"
@@ -293,10 +300,17 @@ export const DetailsModal = ({
                     ))}
                 </div>
 
-                {isMetadata && isInLibrary(book.library) && (
+                {isMetadata && ownedFormats(book.library).length > 0 && (
                   <div className={`${infoCardClass} space-y-1`}>
                     <p className={infoLabelClass}>Library</p>
-                    <LibraryBadge library={book.library} />
+                    <LibraryBadges library={book.library} />
+                  </div>
+                )}
+
+                {requestedFormats(book, pendingRequests).length > 0 && (
+                  <div className={`${infoCardClass} space-y-1`}>
+                    <p className={infoLabelClass}>Requests</p>
+                    <RequestedBadges book={book} pendingRequests={pendingRequests} />
                   </div>
                 )}
 
