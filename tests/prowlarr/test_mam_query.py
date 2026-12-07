@@ -341,6 +341,21 @@ class TestMamQuery:
             search(client, WAR_OF_THE_SPARK)
         assert client.calls == [(MAM, "Magic")]
 
+    def test_request_cut_short_by_the_release_budget_is_a_timeout(self, search, monkeypatch):
+        """A request that times out on the release budget is not blamed on the indexer."""
+        clock = [0.0]
+        monkeypatch.setattr(prowlarr_source.time, "monotonic", lambda: clock[0])
+
+        def read_timeout_hits(indexer_id, query):
+            if indexer_id == OTHER:
+                clock[0] = 61
+                raise ProwlarrSearchError("indexer did not respond")
+
+        client = _Client(on_call=read_timeout_hits)
+        with search_deadline.search_deadline(60), pytest.raises(TimeoutError):
+            search(client, WAR_OF_THE_SPARK)
+        assert client.read_timeouts == [60, 60]
+
     def test_fallback_tries_the_title_before_a_genre_subtitle(self, search):
         book = BookMetadata(
             provider="hardcover",

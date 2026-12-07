@@ -1311,10 +1311,10 @@ class ProwlarrSource(ReleaseSource):
                         torznab_search = partial(torznab_search, read_timeout=remaining)
                     else:
                         _check_timeout()
-                        if time.monotonic() > stop_at:
-                            stop_on_spent_release_budget(outcome)
-                            break
                         if release_deadline is not None:
+                            if time.monotonic() > stop_at:
+                                stop_on_spent_release_budget(outcome)
+                                break
                             torznab_search = partial(
                                 torznab_search, read_timeout=stop_at - time.monotonic()
                             )
@@ -1327,6 +1327,15 @@ class ProwlarrSource(ReleaseSource):
                             search_type="book",
                         )
                     except ProwlarrSearchError as e:
+                        if (
+                            not mam_only
+                            and release_deadline is not None
+                            and time.monotonic() >= stop_at
+                        ):
+                            # Cut short by the release search's budget, not the indexer.
+                            outcome.attempted -= 1
+                            stop_on_spent_release_budget(outcome)
+                            break
                         # One unreachable indexer must not sink the others, but it
                         # is not "no results" either - record it so the caller can
                         # report a failed search instead of an empty one.
