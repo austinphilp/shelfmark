@@ -3,6 +3,7 @@
 import pytest
 
 import shelfmark.release_sources.prowlarr.source as prowlarr_source
+from shelfmark.core import search_deadline
 from shelfmark.core.search_plan import build_release_search_plan
 from shelfmark.metadata_providers import BookMetadata
 from shelfmark.release_sources import SourceUnavailableError
@@ -293,6 +294,24 @@ class TestMamQuery:
             ((OTHER, "Magic"), None),
             ((MAM, "War of the Spark"), 5),
         ]
+
+    def test_fallback_stays_within_the_release_search_budget(self, search, monkeypatch):
+        """A release search with less time left than Prowlarr's own budget caps the retry.
+
+        search_releases_for_book can follow this search with a title-and-author one, so
+        neither may outlast RELEASE_SEARCH_TIMEOUT.
+        """
+        clock = [0.0]
+        monkeypatch.setattr(prowlarr_source.time, "monotonic", lambda: clock[0])
+
+        def release_budget_nearly_spent(indexer_id, query):
+            if (indexer_id, query) == (OTHER, "Magic"):
+                clock[0] = 55
+
+        client = _Client(hits={(MAM, "War of the Spark")}, on_call=release_budget_nearly_spent)
+        with search_deadline.search_deadline(60):
+            assert len(search(client, WAR_OF_THE_SPARK)) == 1
+        assert client.read_timeouts[-1] == 5
 
     def test_fallback_tries_the_title_before_a_genre_subtitle(self, search):
         book = BookMetadata(

@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from shelfmark.metadata_providers import BookMetadata
     from shelfmark.release_sources.prowlarr.mam import MamSearchOptions
 
+from shelfmark.core import search_deadline
 from shelfmark.core.author_match import AUTHOR_UNKNOWN, author_affinity
 from shelfmark.core.config import config
 from shelfmark.core.formats import get_supported_formats
@@ -1193,6 +1194,12 @@ class ProwlarrSource(ReleaseSource):
         try:
             auto_expand_enabled = config.get("PROWLARR_AUTO_EXPAND", False)
             search_budget = _search_budget_seconds(client.indexer_timeout)
+            # Inside a release search, stay within what its budget has left: the MAM
+            # retry below and a later title-and-author search (search_releases_for_book)
+            # must not carry the whole search past RELEASE_SEARCH_TIMEOUT.
+            release_deadline = search_deadline.current()
+            if release_deadline is not None:
+                search_budget = min(search_budget, max(0.0, release_deadline.remaining))
             deadline = time.monotonic() + search_budget
             try:
                 enabled_indexers = client.get_enabled_indexers_detailed(raise_on_error=True)
