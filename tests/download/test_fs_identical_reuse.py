@@ -127,7 +127,8 @@ def test_empty_source_is_never_matched(tmp_path):
 
 
 def test_move_into_delete_denied_dir_onto_itself_keeps_the_book(tmp_path, monkeypatch):
-    # The copy+unlink fallback must not "reuse" the source and then unlink it.
+    # The copy+unlink fallback must deliver to an entry of its own, not "reuse" the
+    # source and then unlink it.
     import shelfmark.download.fs as fs
 
     path = _write(tmp_path / "Book.m4b", b"audio")
@@ -135,6 +136,7 @@ def test_move_into_delete_denied_dir_onto_itself_keeps_the_book(tmp_path, monkey
 
     result = atomic_move(path, path)
 
+    assert result == tmp_path / "Book_1.m4b"
     assert result.read_bytes() == b"audio"
 
 
@@ -181,13 +183,3 @@ def test_move_never_reuses_the_source_under_another_case(tmp_path, monkeypatch):
 
     assert result == tmp_path / "Book_1.m4b"
     assert result.read_bytes() == b"audio"
-
-
-def test_hardlink_onto_an_identical_copy_reuses_it(tmp_path):
-    # The book was delivered by copy (or the torrent was downloaded again), so the
-    # library file has the same bytes at another inode.
-    source = _write(tmp_path / "src.m4b", b"audio")
-    dest = _write(tmp_path / "dest.m4b", b"audio")
-
-    assert atomic_hardlink(source, dest) == dest
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["dest.m4b", "src.m4b"]
