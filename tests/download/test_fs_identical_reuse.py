@@ -4,9 +4,12 @@ A Retry after a failed post-transfer hook replays the whole import. Before this
 behaviour the fs helpers renamed every collision to `_N`, so the library ended up
 with two byte-identical copies of the same book. These tests pin both sides:
 identical content is reused, different content still gets a `_N` name.
+
+Upstream's atomic_hardlink reuses an existing link to the same inode (see
+tests/core/test_hardlink.py); copy and move compare content, so those two are
+what the reuse tests below cover.
 """
 
-import os
 from pathlib import Path
 
 import pytest
@@ -19,7 +22,7 @@ def _write(path: Path, data: bytes) -> Path:
     return path
 
 
-@pytest.mark.parametrize("transfer", [atomic_copy, atomic_hardlink, atomic_move])
+@pytest.mark.parametrize("transfer", [atomic_copy, atomic_move])
 def test_identical_existing_file_is_reused(tmp_path, transfer):
     # The destination already holds the same bytes from an earlier import.
     src_dir = tmp_path / "src"
@@ -34,7 +37,7 @@ def test_identical_existing_file_is_reused(tmp_path, transfer):
     assert result == dest
     assert sorted(p.name for p in lib.iterdir()) == ["Book.m4b"]
     assert dest.read_bytes() == b"audio" * 1000
-    # Only a move consumes its source; copy and hardlink keep it for seeding.
+    # Only a move consumes its source; a copy keeps it for seeding.
     assert source.exists() is (transfer is not atomic_move)
 
 
@@ -55,7 +58,7 @@ def test_same_size_different_content_still_gets_suffix(tmp_path, transfer):
     assert dest.read_bytes() == b"B" * 4096
 
 
-@pytest.mark.parametrize("transfer", [atomic_copy, atomic_hardlink, atomic_move])
+@pytest.mark.parametrize("transfer", [atomic_copy, atomic_move])
 def test_identical_file_found_at_suffixed_slot_is_reused(tmp_path, transfer):
     # Multi-file books whose template has no part number land at Name, Name_1, ...
     # A rerun must find each file's earlier slot instead of appending past the end.
@@ -88,14 +91,30 @@ def test_rerun_of_multifile_batch_adds_no_files(tmp_path):
     assert len(list(lib.iterdir())) == 5
 
 
-def test_hardlink_rerun_reuses_existing_link(tmp_path):
-    # Same inode means the earlier run's hardlink is already the right file.
-    source = _write(tmp_path / "src.m4b", b"audio")
-    dest = tmp_path / "dest.m4b"
-    os.link(source, dest)
+@pytest.mark.parametrize("transfer", [atomic_copy, atomic_hardlink, atomic_move])
+def test_second_delivery_of_the_same_book_changes_nothing(tmp_path, transfer):
+    # Delivering a book that is already in the library, by any transfer mode, must
+    # return the earlier path and leave exactly one intact copy behind.
+    src_dir = tmp_path / "src"
+    lib = tmp_path / "lib"
+    src_dir.mkdir()
+    lib.mkdir()
+    data = b"audio" * 1000
+    source = _write(src_dir / "Book.m4b", data)
 
-    assert atomic_hardlink(source, dest) == dest
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["dest.m4b", "src.m4b"]
+    first = transfer(source, lib / "Book.m4b")
+    if transfer is atomic_move:
+        # A move consumed the source; the retry or re-download stages the same bytes again.
+        _write(source, data)
+    second = transfer(source, lib / "Book.m4b")
+
+    assert second == first == lib / "Book.m4b"
+    assert [p.name for p in lib.iterdir()] == ["Book.m4b"]
+    assert first.read_bytes() == data
+    assert source.exists() is (transfer is not atomic_move)
+    if transfer is atomic_hardlink:
+        assert first.stat().st_ino == source.stat().st_ino
+        assert source.stat().st_nlink == 2
 
 
 def test_empty_source_is_never_matched(tmp_path):
