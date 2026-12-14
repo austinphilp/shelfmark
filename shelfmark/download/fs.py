@@ -500,6 +500,10 @@ _COMPARE_CHUNK_BYTES = 1024 * 1024
 def _same_content(source_path: Path, candidate: Path) -> bool:
     """Return True when `candidate` is a regular file holding exactly `source_path`'s bytes.
 
+    The source's own directory entry never counts, even under another spelling (a
+    case-insensitive share, or a symlinked or bind-mounted parent): a delivery needs
+    its own entry, or removing the source would remove the delivered book.
+
     A size check rules out almost every mismatch cheaply; only equal sizes pay for a
     full byte comparison. Any error reading either file counts as "not the same",
     so callers fall back to their usual `_N` collision naming.
@@ -508,6 +512,10 @@ def _same_content(source_path: Path, candidate: Path) -> bool:
         candidate_stat = candidate.lstat()
         source_stat = source_path.stat()
         if not stat.S_ISREG(candidate_stat.st_mode):
+            return False
+        if source_path.name.casefold() == candidate.name.casefold() and source_path.parent.samefile(
+            candidate.parent
+        ):
             return False
         # Empty files are skipped: a zero-byte candidate may be another writer's
         # O_EXCL placeholder (see `_claim_destination`) rather than a finished file.
@@ -542,23 +550,6 @@ def _reuse_identical(source_path: Path, candidate: Path, action: str) -> bool:
     return True
 
 
-def _is_same_path(a: Path, b: Path) -> bool:
-    """Return True when unlinking `a` would remove the only name of the file at `b`.
-
-    Covers a literal same path, a symlinked parent, and a case-insensitive share where
-    `Book.m4b` and `book.m4b` are one entry. A second hard link is not the same path:
-    removing the source then leaves the data reachable at `b`.
-    """
-    try:
-        if run_blocking_io(a.resolve) == run_blocking_io(b.resolve):
-            return True
-        a_stat = run_blocking_io(a.stat)
-        b_stat = run_blocking_io(b.stat)
-    except OSError:
-        return os.path.normpath(str(a)) == os.path.normpath(str(b))
-    return (a_stat.st_dev, a_stat.st_ino) == (b_stat.st_dev, b_stat.st_ino) and a_stat.st_nlink <= 1
-
-
 def _move_via_copy(source_path: Path, dest_path: Path, max_attempts: int) -> Path:
     """Deliver a move as copy + source unlink.
 
@@ -566,10 +557,7 @@ def _move_via_copy(source_path: Path, dest_path: Path, max_attempts: int) -> Pat
     own and can delete), so only the destination-side semantics change.
     """
     final_path = atomic_copy(source_path, dest_path, max_attempts=max_attempts)
-    # atomic_copy reuses an identical file in place; when that is the source itself,
-    # deleting the "source" would delete the only copy.
-    if not _is_same_path(source_path, final_path):
-        _discard_path(source_path)
+    _discard_path(source_path)
     return final_path
 
 
@@ -611,8 +599,7 @@ def atomic_move(source_path: Path, dest_path: Path, max_attempts: int = 100) -> 
         claimed = False
         if run_blocking_io(try_path.exists):
             if _reuse_identical(source_path, try_path, "move"):
-                if not _is_same_path(source_path, try_path):
-                    run_blocking_io(source_path.unlink)
+                run_blocking_io(source_path.unlink)
                 return try_path
             # Some filesystems can report false positives for exists() with
             # special characters. Probe with O_EXCL to confirm.
@@ -789,6 +776,10 @@ def atomic_hardlink(source_path: Path, dest_path: Path, max_attempts: int = 100)
                     )
                     if not same_entry:
                         return try_path
+            # Same bytes at another inode: delivered earlier by copy, or the torrent was
+            # downloaded again.
+            if _reuse_identical(source_path, try_path, "hardlink"):
+                return try_path
             continue
         except OSError as e:
             permission_error = _is_permission_error(e)
